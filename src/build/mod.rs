@@ -2,6 +2,7 @@
 
 mod images;
 pub mod logs;
+mod output;
 
 use crate::{
     api::responses::VerificationWebhookPayload,
@@ -19,9 +20,13 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{io::AsyncWriteExt, process::Command};
+use tokio::process::Command;
 use tracing::{error, info};
 use uuid::Uuid;
+
+const MAX_BUILD_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
+const LOG_PERSIST_TIMEOUT: Duration = Duration::from_secs(30);
+const ERROR_SUMMARY_CHARS: usize = 1024;
 
 const WEBHOOK_RETRIES: u32 = 3;
 const WEBHOOK_RETRY_DELAY: Duration = Duration::from_millis(2000);
@@ -53,34 +58,27 @@ pub async fn run_build(
     );
 
     let mut cmd = build_command(&params, rpc_url);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ApiError::Build(format!("spawn solana-verify: {e}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(b"n\n")
-            .await
-            .map_err(|e| ApiError::Build(format!("write to solana-verify stdin: {e}")))?;
-    }
-    let output = child
-        .wait_with_output()
-        .await
-        .map_err(|e| ApiError::Build(format!("wait solana-verify: {e}")))?;
+    let output = output::run(&mut cmd, MAX_BUILD_OUTPUT_BYTES).await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
 
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if let Some(error) = output_failure(&output, rpc_url) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let persist = async {
+            if let Err(e) = build_logs::write_logs(&stderr, &stdout, &log_id, rpc_url, output.truncated).await 
+            {
+                error!("write build logs: {}", e);
+            }
+            if let Err(e) = db.insert_build_log(build_id, &params.program_id, &log_id).await
+            {
+                error!("insert build log row: {}", e);
+            }
+        };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if let Err(e) = build_logs::write_logs(&stderr, &stdout, &log_id, rpc_url).await {
-            error!("write build logs: {}", e);
-        }
-        if let Err(e) = db
-            .insert_build_log(build_id, &params.program_id, &log_id)
-            .await
+        if tokio::time::timeout(LOG_PERSIST_TIMEOUT, persist).await.is_err()
         {
-            error!("insert build log row: {}", e);
+            error!(%build_id, "timed out persisting build logs");
         }
-        return Err(ApiError::Build(stdout));
+        return Err(error);
     }
 
     let on_chain_hash =
@@ -312,6 +310,24 @@ pub fn validate_build_params(params: &NewBuild) -> Result<NewBuild> {
         params.workspace_path = legacy_mount_path;
     }
     Ok(params)
+}
+
+fn output_failure(output: &output::BuildOutput, rpc_url: &str) -> Option<ApiError> {
+    if output.truncated {
+        return Some(ApiError::Build(format!("build output exceeded {MAX_BUILD_OUTPUT_BYTES} byte limit (solana-verify exited with {}); captured logs are truncated", output.status)));
+    }
+    (!output.status.success()).then(|| {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let summary: String = build_logs::sanitize_log_content(&stdout, rpc_url, false)
+            .chars()
+            .take(ERROR_SUMMARY_CHARS)
+            .collect();
+
+        ApiError::Build(format!(
+            "solana-verify exited with {} : {summary}",
+            output.status
+        ))
+    })
 }
 
 #[cfg(test)]
