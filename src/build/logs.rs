@@ -204,7 +204,8 @@ mod tests {
 
     #[test]
     fn truncated_url_cut_through_api_key() {
-        let rpc_url = "https://mainnet.helius-rpc.com/?api-key=01234567-89ab-cdef-0123-456789abcdef";
+        let rpc_url =
+            "https://mainnet.helius-rpc.com/?api-key=01234567-89ab-cdef-0123-456789abcdef";
         let log = "solana-verify: connecting to https://mainnet.helius-rpc.com/?api-key=0123";
 
         let scrubbed = sanitize_log_content(log, rpc_url, true);
