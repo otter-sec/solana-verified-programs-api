@@ -40,19 +40,20 @@ pub async fn write_logs(
     std_out: &str,
     file_name: &str,
     rpc_url: &str,
+    truncated: bool,
 ) -> Result<()> {
     validate_file_name(file_name)?;
     let logs_dir = Path::new(LOGS_DIR);
 
-    if !logs_dir.exists() {
+    if !fs::try_exists(logs_dir).await? {
         error!("Logs directory does not exist: {}", LOGS_DIR);
         return Err(
             std::io::Error::new(std::io::ErrorKind::NotFound, "Logs directory not found").into(),
         );
     }
 
-    let sanitized_stderr = sanitize_log_content(std_err, rpc_url);
-    let sanitized_stdout = sanitize_log_content(std_out, rpc_url);
+    let sanitized_stderr = sanitize_log_content(std_err, rpc_url, truncated);
+    let sanitized_stdout = sanitize_log_content(std_out, rpc_url, truncated);
 
     // Write stderr log
     let err_path = get_log_path(file_name, "err");
@@ -118,8 +119,28 @@ pub async fn read_logs(file_name: &str) -> Value {
 
 /// Replaces any occurrence of the (potentially secret) `rpc_url` with the
 /// Solana mainnet endpoint so build logs don't leak API keys.
-fn sanitize_log_content(content: &str, rpc_url: &str) -> String {
-    content.replace(rpc_url, SOLANA_MAINNET_RPC)
+pub(super) fn sanitize_log_content(content: &str, rpc_url: &str, truncated: bool) -> String {
+    if rpc_url.is_empty() {
+        return content.to_owned();
+    }
+
+    let mut redacted = content.replace(rpc_url, SOLANA_MAINNET_RPC);
+    if truncated {
+        let t = redacted.trim_end_matches(char::REPLACEMENT_CHARACTER);
+        let s = t.len().saturating_sub(rpc_url.len() - 1);
+
+        let f = t
+            .char_indices()
+            .rev()
+            .take_while(|(i, _)| *i >= s)
+            .filter(|(i, _)| rpc_url.starts_with(&t[*i..]))
+            .map(|(i, _)| i)
+            .last();
+        if let Some(i) = f {
+            redacted.truncate(i);
+        }
+    }
+    redacted
 }
 
 /// Constructs the full path for a log file
@@ -172,9 +193,23 @@ mod tests {
         let rpc_url = "https://secret-rpc.example.com/key=abc";
         let test_content = format!("Using RPC URL: {rpc_url}");
         let expected = format!("Using RPC URL: {SOLANA_MAINNET_RPC}");
-        assert_eq!(sanitize_log_content(&test_content, rpc_url), expected);
+        assert_eq!(
+            sanitize_log_content(&test_content, rpc_url, false),
+            expected
+        );
 
         let unchanged = "Build successful without RPC URL references";
-        assert_eq!(sanitize_log_content(unchanged, rpc_url), unchanged);
+        assert_eq!(sanitize_log_content(unchanged, rpc_url, false), unchanged);
+    }
+
+    #[test]
+    fn truncated_url_cut_through_api_key() {
+        let rpc_url = "https://mainnet.helius-rpc.com/?api-key=01234567-89ab-cdef-0123-456789abcdef";
+        let log = "solana-verify: connecting to https://mainnet.helius-rpc.com/?api-key=0123";
+
+        let scrubbed = sanitize_log_content(log, rpc_url, true);
+        assert_eq!(scrubbed, "solana-verify: connecting to ");
+        assert!(!scrubbed.contains("api-key"));
+        assert!(!scrubbed.contains("helius-rpc"));
     }
 }
