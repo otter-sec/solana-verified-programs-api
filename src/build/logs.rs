@@ -42,8 +42,26 @@ pub async fn write_logs(
     rpc_url: &str,
     truncated: bool,
 ) -> Result<()> {
+    write_logs_in_dir(
+        std_err,
+        std_out,
+        file_name,
+        rpc_url,
+        truncated,
+        Path::new(LOGS_DIR),
+    )
+    .await
+}
+
+async fn write_logs_in_dir(
+    std_err: &str,
+    std_out: &str,
+    file_name: &str,
+    rpc_url: &str,
+    truncated: bool,
+    logs_dir: &Path,
+) -> Result<()> {
     validate_file_name(file_name)?;
-    let logs_dir = Path::new(LOGS_DIR);
 
     if !fs::try_exists(logs_dir).await? {
         error!("Logs directory does not exist: {}", LOGS_DIR);
@@ -56,7 +74,7 @@ pub async fn write_logs(
     let sanitized_stdout = sanitize_log_content(std_out, rpc_url, truncated);
 
     // Write stderr log
-    let err_path = get_log_path(file_name, "err");
+    let err_path = get_log_path(file_name, "err", logs_dir);
     write_log_file(&err_path, &sanitized_stderr)
         .await
         .map_err(|e| {
@@ -65,7 +83,7 @@ pub async fn write_logs(
         })?;
 
     // Write stdout log
-    let out_path = get_log_path(file_name, "out");
+    let out_path = get_log_path(file_name, "out", logs_dir);
     write_log_file(&out_path, &sanitized_stdout)
         .await
         .map_err(|e| {
@@ -89,8 +107,8 @@ pub async fn read_logs(file_name: &str) -> Value {
         error!("Refusing to read logs with bad file name: {}", e);
         return json!({ "error": "We could not find the logs for this program" });
     }
-    let err_path = get_log_path(file_name, "err");
-    let out_path = get_log_path(file_name, "out");
+    let err_path = get_log_path(file_name, "err", Path::new(LOGS_DIR));
+    let out_path = get_log_path(file_name, "out", Path::new(LOGS_DIR));
 
     // Read log contents
     let std_err = fs::read_to_string(&err_path).await.unwrap_or_else(|e| {
@@ -144,8 +162,8 @@ pub(super) fn sanitize_log_content(content: &str, rpc_url: &str, truncated: bool
 }
 
 /// Constructs the full path for a log file
-fn get_log_path(file_name: &str, log_type: &str) -> PathBuf {
-    Path::new(LOGS_DIR).join(format!("{file_name}_{log_type}.log"))
+fn get_log_path(file_name: &str, log_type: &str, logs_dir: &Path) -> PathBuf {
+    logs_dir.join(format!("{file_name}_{log_type}.log"))
 }
 
 /// Writes content to a log file
@@ -171,21 +189,28 @@ mod tests {
     #[tokio::test]
     async fn test_log_file_operations() {
         let temp_dir = tempdir().unwrap();
-        let test_logs_dir = temp_dir.path().join("logs");
-        fs::create_dir(&test_logs_dir).unwrap();
-
-        let file_name = "test_build";
-        let std_out = "Build successful";
-        let std_err = "Warning: deprecated feature";
-
-        let err_path = test_logs_dir.join(format!("{file_name}_err.log"));
-        let out_path = test_logs_dir.join(format!("{file_name}_out.log"));
-
-        write_log_file(&err_path, std_err).await.unwrap();
-        write_log_file(&out_path, std_out).await.unwrap();
-
-        assert_eq!(std::fs::read_to_string(&err_path).unwrap(), std_err);
-        assert_eq!(std::fs::read_to_string(&out_path).unwrap(), std_out);
+        let file_name = Uuid::new_v4().to_string();
+        let rpc = "https://private.example/key=secret";
+        write_logs_in_dir(
+            &format!("warning from {rpc}"),
+            &format!("connecting to {rpc}"),
+            &file_name,
+            rpc,
+            false,
+            temp_dir.path(),
+        )
+        .await
+        .unwrap();
+        let err_path = get_log_path(&file_name, "err", temp_dir.path());
+        let out_path = get_log_path(&file_name, "out", temp_dir.path());
+        assert_eq!(
+            fs::read_to_string(&err_path).unwrap(),
+            format!("warning from {SOLANA_MAINNET_RPC}")
+        );
+        assert_eq!(
+            fs::read_to_string(&out_path).unwrap(),
+            format!("connecting to {SOLANA_MAINNET_RPC}")
+        );
     }
 
     #[test]
@@ -212,5 +237,87 @@ mod tests {
         assert_eq!(scrubbed, "solana-verify: connecting to ");
         assert!(!scrubbed.contains("api-key"));
         assert!(!scrubbed.contains("helius-rpc"));
+    }
+
+    #[test]
+    fn every_partial_url_boundary_is_scrubbed_including_utf8_splits() {
+        for rpc in [
+            "https://private.example/key=secret-h",
+            "https://private.example/key=café-token",
+        ] {
+            for cut in 1..rpc.len() {
+                let partial = String::from_utf8_lossy(&rpc.as_bytes()[..cut]);
+                let log = format!("complete {rpc} partial {partial}");
+                assert_eq!(
+                    sanitize_log_content(&log, rpc, true),
+                    format!("complete {SOLANA_MAINNET_RPC} partial "),
+                    "cut at byte {cut}"
+                );
+            }
+            assert_eq!(sanitize_log_content(rpc, rpc, true), SOLANA_MAINNET_RPC);
+        }
+        for truncated in [false, true] {
+            assert_eq!(
+                sanitize_log_content("ordinary output", "", truncated),
+                "ordinary output"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn captured_rpc_fragments_never_reach_stdout_or_stderr_log_files() {
+        use std::{process::Stdio, time::Duration};
+        let rpc = "https://private.example/key=café-token";
+        for (script, stream) in [
+            ("printf '%s' \"$1\"", "out"),
+            ("printf '%s' \"$1\" >&2", "err"),
+        ] {
+            for cut in [rpc.find('é').unwrap() + 1, rpc.find("token").unwrap() + 3] {
+                let text = format!("connecting {rpc}");
+                let mut cmd = tokio::process::Command::new("/bin/sh");
+                cmd.args(["-c", script, "redaction-test", &text])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                let output = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    crate::build::output::run(&mut cmd, "connecting ".len() + cut),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(output.truncated);
+                let dir = tempdir().unwrap();
+                let id = Uuid::new_v4().to_string();
+                write_logs_in_dir(
+                    &String::from_utf8_lossy(&output.stderr),
+                    &String::from_utf8_lossy(&output.stdout),
+                    &id,
+                    rpc,
+                    output.truncated,
+                    dir.path(),
+                )
+                .await
+                .unwrap();
+                for kind in ["out", "err"] {
+                    let content = fs::read_to_string(get_log_path(&id, kind, dir.path())).unwrap();
+                    assert_eq!(content, if kind == stream { "connecting " } else { "" });
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn log_writer_rejects_paths_before_writing_any_files() {
+        let dir = tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        fs::create_dir(&logs).unwrap();
+        let error = write_logs_in_dir("stderr", "stdout", "../escape", "", false, &logs)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApiError::BadRequest(_)));
+        assert_eq!(fs::read_dir(&logs).unwrap().count(), 0);
+        assert!(!dir.path().join("escape_out.log").exists());
     }
 }
