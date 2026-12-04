@@ -3,13 +3,13 @@ use crate::errors::{ApiError, Result};
 use std::process::ExitStatus;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    process::Command
+    process::Command,
 };
-pub(super) struct BuildOutput{
+pub(super) struct BuildOutput {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-    pub truncated: bool
+    pub truncated: bool,
 }
 
 pub(super) async fn run(cmd: &mut Command, max_bytes: usize) -> Result<BuildOutput> {

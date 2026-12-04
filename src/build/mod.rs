@@ -63,17 +63,22 @@ pub async fn run_build(
     if let Some(error) = output_failure(&output, rpc_url) {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let persist = async {
-            if let Err(e) = build_logs::write_logs(&stderr, &stdout, &log_id, rpc_url, output.truncated).await 
+            if let Err(e) =
+                build_logs::write_logs(&stderr, &stdout, &log_id, rpc_url, output.truncated).await
             {
                 error!("write build logs: {}", e);
             }
-            if let Err(e) = db.insert_build_log(build_id, &params.program_id, &log_id).await
+            if let Err(e) = db
+                .insert_build_log(build_id, &params.program_id, &log_id)
+                .await
             {
                 error!("insert build log row: {}", e);
             }
         };
 
-        if tokio::time::timeout(LOG_PERSIST_TIMEOUT, persist).await.is_err()
+        if tokio::time::timeout(LOG_PERSIST_TIMEOUT, persist)
+            .await
+            .is_err()
         {
             error!(%build_id, "timed out persisting build logs");
         }
