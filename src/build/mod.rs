@@ -1,6 +1,9 @@
 //! Spawning and lifecycle of `solana-verify` builds.
 
+#[doc(hidden)]
+pub mod docker;
 pub mod logs;
+mod output;
 
 use crate::{
     api::responses::VerificationWebhookPayload,
@@ -18,9 +21,15 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{io::AsyncWriteExt, process::Command};
+use tokio::{process::Command, sync::OwnedSemaphorePermit};
 use tracing::{error, info};
 use uuid::Uuid;
+
+/// Combined stdout/stderr limit per build (10 MiB).
+const MAX_BUILD_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
+const BUILD_TIMEOUT: Duration = Duration::from_secs(45 * 60);
+const LOG_PERSIST_TIMEOUT: Duration = Duration::from_secs(30);
+const ERROR_SUMMARY_CHARS: usize = 1024;
 
 const WEBHOOK_RETRIES: u32 = 3;
 const WEBHOOK_RETRY_DELAY: Duration = Duration::from_millis(2000);
@@ -37,11 +46,13 @@ pub struct VerifyOutcome {
 /// Runs `solana-verify verify-from-repo` once and parses the output. On
 /// failure, writes the logs to disk. Does not update the `builds` row --
 /// see [`execute`] for the full lifecycle.
+/// Container cleanup owns the permit until no labelled containers remain.
 pub async fn run_build(
     build_id: Uuid,
     params: &NewBuild,
     db: &DbClient,
     rpc_url: &str,
+    permit: OwnedSemaphorePermit,
 ) -> Result<VerifyOutcome> {
     let params = sanitize_build_paths(params)?;
     let log_id = Uuid::new_v4().to_string();
@@ -52,34 +63,53 @@ pub async fn run_build(
     );
 
     let mut cmd = build_command(&params, rpc_url);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ApiError::Build(format!("spawn solana-verify: {e}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(b"n\n")
-            .await
-            .map_err(|e| ApiError::Build(format!("write to solana-verify stdin: {e}")))?;
+    let mut containers = docker::BuildContainers::prepare(&mut cmd, permit).await?;
+    let mut output = match output::run(&mut cmd, MAX_BUILD_OUTPUT_BYTES, BUILD_TIMEOUT).await {
+        Ok(output) => output,
+        Err(error) => {
+            containers.abort_before_spawn();
+            return Err(error);
+        }
+    };
+    if let Err(error) = containers.finish().await {
+        let cause = match &output.status {
+            Ok(status) => format!("solana-verify exited with {status}"),
+            Err(error) => error.to_string(),
+        };
+        output.status = Err(ApiError::Build(format!("{cause}; {error}")));
     }
-    let output = child
-        .wait_with_output()
-        .await
-        .map_err(|e| ApiError::Build(format!("wait solana-verify: {e}")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
 
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if let Err(e) = build_logs::write_logs(&stderr, &stdout, &log_id, rpc_url).await {
-            error!("write build logs: {}", e);
-        }
-        if let Err(e) = db
-            .insert_build_log(build_id, &params.program_id, &log_id)
+    let failure = match output.status {
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(ApiError::Build(format!(
+            "solana-verify exited with {status}: {}",
+            build_error_summary(&stdout, rpc_url)
+        ))),
+        Err(error) => Some(error),
+    };
+    if let Some(error) = failure {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // Retain capacity through both container cleanup and captured log
+        // persistence, so failed builds cannot accumulate unbounded buffers.
+        let persist = async {
+            if let Err(e) = build_logs::write_logs(&stderr, &stdout, &log_id, rpc_url).await {
+                error!("write build logs: {}", e);
+            }
+            if let Err(e) = db
+                .insert_build_log(build_id, &params.program_id, &log_id)
+                .await
+            {
+                error!("insert build log row: {}", e);
+            }
+        };
+        if tokio::time::timeout(LOG_PERSIST_TIMEOUT, persist)
             .await
+            .is_err()
         {
-            error!("insert build log row: {}", e);
+            error!(%build_id, "timed out persisting build logs");
         }
-        return Err(ApiError::Build(stdout));
+        return Err(error);
     }
 
     let on_chain_hash =
@@ -92,6 +122,13 @@ pub async fn run_build(
         on_chain_hash,
         executable_hash,
     })
+}
+
+fn build_error_summary(stdout: &str, rpc_url: &str) -> String {
+    build_logs::sanitize_log_content(stdout, rpc_url)
+        .chars()
+        .take(ERROR_SUMMARY_CHARS)
+        .collect()
 }
 
 // TODO: drive solana-verify in-process if it gains a library API; the
@@ -140,15 +177,16 @@ fn build_command(p: &NewBuild, rpc_url: &str) -> Command {
     cmd
 }
 
-/// End-to-end async build. What gets `tokio::spawn`ed by the verify handlers.
+/// End-to-end async build. Caller reserves a build slot before inserting/spawning.
 pub async fn execute(
     build_id: Uuid,
     params: NewBuild,
     state: AppState,
     webhook_url: Option<String>,
+    permit: OwnedSemaphorePermit,
 ) {
     let program_id = params.program_id;
-    let result = run_build(build_id, &params, &state.db, &state.rpc_url).await;
+    let result = run_build(build_id, &params, &state.db, &state.rpc_url, permit).await;
     let payload = match &result {
         Ok(out) => {
             finalize_completed(&state.db, &state.rpc, build_id, out, &program_id).await;
@@ -311,6 +349,23 @@ pub fn sanitize_build_paths(params: &NewBuild) -> Result<NewBuild> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_summary_redacts_rpc_url_before_truncating() {
+        let rpc_url = "https://secret-rpc.example.com/key=abc";
+        let public_rpc = "https://api.mainnet-beta.solana.com";
+        assert_eq!(
+            build_error_summary(&format!("Using {rpc_url}"), rpc_url),
+            format!("Using {public_rpc}")
+        );
+
+        // The URL crosses the character limit. Truncating first would prevent
+        // replacement of the full URL and leak a partial private endpoint.
+        let prefix = "é".repeat(ERROR_SUMMARY_CHARS - 25);
+        let summary = build_error_summary(&format!("{prefix}{rpc_url}"), rpc_url);
+        assert_eq!(summary.chars().count(), ERROR_SUMMARY_CHARS);
+        assert_eq!(summary, format!("{prefix}https://api.mainnet-beta."));
+    }
 
     #[test]
     fn extracts_prefixed_hash() {

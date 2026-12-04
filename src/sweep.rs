@@ -117,14 +117,35 @@ async fn drain_reverify_queue(state: &AppState) {
     };
 
     for (program_id, authority) in candidates {
-        if let Err(e) = reverify_one(state, &program_id, authority).await {
-            error!("sweep: reverify {}: {}", program_id, e);
+        if state.build_slots.available_permits() == 0 {
+            break;
         }
-        // Clear regardless of outcome -- only a fresh drift re-queues it.
-        if let Err(e) = state.db.clear_pending_reverify(&program_id).await {
-            error!("sweep: clear pending for {}: {}", program_id, e);
+        match reverify_one(state, &program_id, authority).await {
+            Ok(ReverifyOutcome::Started | ReverifyOutcome::Skipped) => {
+                // Clear once handled; only a fresh drift re-queues it.
+                if let Err(e) = state.db.clear_pending_reverify(&program_id).await {
+                    error!("sweep: clear pending for {}: {}", program_id, e);
+                }
+            }
+            Ok(ReverifyOutcome::NoCapacity) => {
+                // Leave pending for a later cycle when a build slot is free.
+                info!("sweep: no build slot for {}, leaving pending", program_id);
+                break;
+            }
+            Err(e) => {
+                error!("sweep: reverify {}: {}", program_id, e);
+                if let Err(e) = state.db.clear_pending_reverify(&program_id).await {
+                    error!("sweep: clear pending for {}: {}", program_id, e);
+                }
+            }
         }
     }
+}
+
+enum ReverifyOutcome {
+    Started,
+    Skipped,
+    NoCapacity,
 }
 
 /// Fetches the program's current Otter Verify PDA and, unless an identical
@@ -134,7 +155,7 @@ async fn reverify_one(
     state: &AppState,
     program_id: &Address,
     authority: Option<String>,
-) -> Result<()> {
+) -> Result<ReverifyOutcome> {
     // signer=None -> tries the authority, then the whitelisted SIGNER_KEYS.
     let (otter_params, _) =
         match get_otter_verify_params(&state.rpc, &program_id.to_string(), None, authority).await {
@@ -142,7 +163,7 @@ async fn reverify_one(
             Err(e) => {
                 // No trusted PDA to build from -- nothing to do, not an error.
                 info!("sweep: no usable PDA for {}, skipping: {}", program_id, e);
-                return Ok(());
+                return Ok(ReverifyOutcome::Skipped);
             }
         };
 
@@ -151,14 +172,25 @@ async fn reverify_one(
     // Skip if these params were already built (any status, incl. failed):
     // covers the unchanged-PDA case and avoids retrying failures.
     if state.db.has_build_for_params(&new_build).await? {
-        return Ok(());
+        return Ok(ReverifyOutcome::Skipped);
     }
 
-    let build_id = state.db.insert_build(&new_build).await?;
+    let permit = match state.build_slots.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => return Ok(ReverifyOutcome::NoCapacity),
+    };
+
+    let build_id = match state.db.insert_build(&new_build).await {
+        Ok(id) => id,
+        Err(e) => {
+            drop(permit);
+            return Err(e);
+        }
+    };
     info!("sweep: re-verifying {} (build {})", program_id, build_id);
     let task_state = state.clone();
     tokio::spawn(async move {
-        build::execute(build_id, new_build, task_state, None).await;
+        build::execute(build_id, new_build, task_state, None, permit).await;
     });
-    Ok(())
+    Ok(ReverifyOutcome::Started)
 }

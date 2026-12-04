@@ -103,6 +103,45 @@ curl https://verify.osec.io/resolve-hash/29e7713aa3c48e242e2847bc031fe2a03eb61aa
 - **Status/query endpoints**: 10,000 requests/second globally, ~100 requests/second per IP (burst 200)
 - **Webhook endpoints** (`/pda`, `/unverify`): not rate limited; require a valid `AUTHORIZATION` header instead
 
+Builds share two execution slots per API process across verification endpoints
+and background reverification. New verification requests receive HTTP 503 when
+both slots are occupied; background work remains pending for a later sweep.
+Each `solana-verify` invocation has a 45-minute timeout and a combined 10 MiB
+stdout/stderr limit. Exceeding either fails the build and attempts to stop the
+CLI, retaining the captured output as failure logs. Shutdown allows 15 seconds for SIGTERM
+before SIGKILL, followed by at most 5 seconds waiting to reap the CLI;
+failure-log persistence is limited to another 30 seconds.
+
+Each invocation uses the companion `build-docker` executable (installed beside
+the API) to label its containers and gate creation against cleanup. All exits,
+including failed builds and timeouts, remove the labelled containers and verify
+that none remain before returning the execution slot. If Docker is unavailable,
+cleanup retries in the background with backoff up to 30 seconds while retaining
+that slot; the build records
+a cleanup failure after 30 seconds. Slots recover automatically when cleanup
+succeeds. Synchronous requests wait for an owned job, so disconnecting does not
+cancel container cleanup, log persistence, or database finalization.
+
+Build both executables with `cargo build --release`; deploy `build-docker`
+beside `verified_programs_api`. The Dockerfile includes both. The helper's run
+translation matches the pinned `solana-verify` version and must be reviewed
+when upgrading that CLI. For local development, run `cargo build --bins` before
+`cargo run --bin verified_programs_api`; `cargo run` alone may not build the helper.
+
+Image inspection and pulls run outside the creation gate and are cancelled when
+cleanup closes that gate. Creation uses `--pull=never`, so a stalled registry
+cannot retain the gate after the build deadline. A genuinely stalled Docker
+create request still retains capacity until it completes and cleanup can verify
+absence; force-breaking that gate would allow late containers to escape cleanup.
+The helper's PATH has no fallback to the real Docker binary, so deletion of its
+temporary directory fails closed. The directory is rebuilt before the next job.
+
+After an abrupt API/host shutdown, stop admission and all API/build CLI/helper
+processes, clean up remaining containers labelled `io.osec.sol-verify.build`,
+then start the API. Cleaning containers while those processes are live can
+race with creation. Independent container/host resource limits and disk/log
+retention policies are still required.
+
 ### Security
 
 To mitigate against false verification results (`matches_deployed` being incorrect), program upgrades are listened for via a Helius webhook to keep `on_chain_hash` in sync. All programs are also fetched every ~5 minutes in case a webhook is missed or a program is closed.

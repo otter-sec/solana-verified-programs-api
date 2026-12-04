@@ -23,6 +23,8 @@ COPY --from=api_build /solana_verified_program_api/target/release/verified_progr
 
 COPY --from=api_build /usr/local/cargo/bin/solana-verify /usr/local/bin/solana-verify
 
+COPY --from=api_build /solana_verified_program_api/target/release/build-docker ./build-docker
+
 RUN apt-get update && apt-get install -y docker.io ca-certificates && rm -rf /var/lib/apt/lists/*
 
 CMD ["./verified_programs_api"]

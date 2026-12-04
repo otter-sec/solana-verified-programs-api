@@ -117,6 +117,20 @@ pub fn create_internal_error() -> (StatusCode, Json<ApiResponse>) {
     )
 }
 
+/// Retryable response when all build slots are occupied.
+pub fn create_busy_error() -> (StatusCode, Json<ApiResponse>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(
+            ErrorResponse {
+                status: Status::Error,
+                error: "Build capacity exhausted; retry later".to_string(),
+            }
+            .into(),
+        ),
+    )
+}
+
 /// Inserts the build row and returns its UUID. Caller must set
 /// `params.signer` first.
 pub async fn create_and_insert_build(

@@ -1,5 +1,7 @@
 use super::async_verify::SolanaProgramBuildParams;
-use super::verify_helpers::{create_and_insert_build, create_internal_error, setup_verification};
+use super::verify_helpers::{
+    create_and_insert_build, create_busy_error, create_internal_error, setup_verification,
+};
 use crate::{
     api::responses::{
         build_repository_url, ApiResponse, ErrorResponse, JobStatus, Status, StatusResponse,
@@ -11,6 +13,7 @@ use crate::{
 };
 use axum::{extract::State, http::StatusCode, Json};
 use chrono::Utc;
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::{error, info};
 
 /// `POST /verify_sync` -- verify synchronously and respond with the result.
@@ -68,12 +71,34 @@ async fn process_verification_sync(
         );
     }
 
+    let permit = match state.build_slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => return create_busy_error(),
+    };
+
+    // The task owns insert, process cleanup, logs and finalization. Dropping the
+    // request's JoinHandle detaches it; client cancellation cannot abort the job.
+    match tokio::spawn(run_verification_sync(state, params, permit)).await {
+        Ok(response) => response,
+        Err(error) => {
+            error!("synchronous verification task failed: {error}");
+            create_internal_error()
+        }
+    }
+}
+
+async fn run_verification_sync(
+    state: AppState,
+    params: NewBuild,
+    permit: OwnedSemaphorePermit,
+) -> (StatusCode, Json<ApiResponse>) {
     let uuid = match create_and_insert_build(&state.db, &params).await {
         Ok(uuid) => uuid,
         Err(error_response) => return error_response,
     };
 
-    match build::run_build(uuid, &params, &state.db, &state.rpc_url).await {
+    let result = build::run_build(uuid, &params, &state.db, &state.rpc_url, permit).await;
+    match result {
         Ok(outcome) => {
             build::finalize_completed(&state.db, &state.rpc, uuid, &outcome, &params.program_id)
                 .await;

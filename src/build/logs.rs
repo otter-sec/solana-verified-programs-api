@@ -44,7 +44,7 @@ pub async fn write_logs(
     validate_file_name(file_name)?;
     let logs_dir = Path::new(LOGS_DIR);
 
-    if !logs_dir.exists() {
+    if !fs::try_exists(logs_dir).await? {
         error!("Logs directory does not exist: {}", LOGS_DIR);
         return Err(
             std::io::Error::new(std::io::ErrorKind::NotFound, "Logs directory not found").into(),
@@ -118,7 +118,7 @@ pub async fn read_logs(file_name: &str) -> Value {
 
 /// Replaces any occurrence of the (potentially secret) `rpc_url` with the
 /// Solana mainnet endpoint so build logs don't leak API keys.
-fn sanitize_log_content(content: &str, rpc_url: &str) -> String {
+pub(super) fn sanitize_log_content(content: &str, rpc_url: &str) -> String {
     content.replace(rpc_url, SOLANA_MAINNET_RPC)
 }
 

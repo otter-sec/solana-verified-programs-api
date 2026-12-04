@@ -6,6 +6,10 @@ use crate::db::DbClient;
 use axum::extract::FromRef;
 use solana_client::nonblocking::rpc_client::RpcClient;
 use std::sync::{atomic::AtomicI64, Arc};
+use tokio::sync::Semaphore;
+
+/// Per-process cap on concurrent `solana-verify` invocations and captured logs.
+pub const MAX_CONCURRENT_BUILDS: usize = 2;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -24,6 +28,8 @@ pub struct AppState {
     /// Unix-seconds of the last completed sweep, written only by the sweep
     /// loop; `0` = none since startup. Drives `/health/background-jobs`.
     pub last_sweep_at: Arc<AtomicI64>,
+    /// Limits how many builds run at once (async + sync + sweep).
+    pub build_slots: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -42,6 +48,7 @@ impl AppState {
             sweep_interval_seconds,
             max_reverifies_per_sweep,
             last_sweep_at: Arc::new(AtomicI64::new(0)),
+            build_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_BUILDS)),
         }
     }
 }

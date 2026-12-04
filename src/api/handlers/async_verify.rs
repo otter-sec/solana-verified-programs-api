@@ -1,4 +1,4 @@
-use super::verify_helpers::{create_and_insert_build, setup_verification};
+use super::verify_helpers::{create_and_insert_build, create_busy_error, setup_verification};
 use crate::{
     api::responses::{ApiResponse, ErrorResponse, JobStatus, Status, VerifyResponse},
     build,
@@ -10,6 +10,7 @@ use crate::{
 use axum::{extract::State, http::StatusCode, Json};
 use serde::Deserialize;
 use solana_client::nonblocking::rpc_client::RpcClient;
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::{error, info};
 use uuid::Uuid;
 
@@ -113,12 +114,18 @@ pub async fn process_verification(
         );
     }
 
+    // Admit before inserting a row or spawning a task; never queue unbounded work.
+    let permit = match state.build_slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => return create_busy_error(),
+    };
+
     let verification_uuid = match create_and_insert_build(&state.db, &payload).await {
         Ok(uuid) => uuid,
         Err(error_response) => return error_response,
     };
 
-    spawn_verification_task(state, payload, verification_uuid, webhook_url).await;
+    spawn_verification_task(state, payload, verification_uuid, webhook_url, permit).await;
 
     (
         StatusCode::OK,
@@ -139,11 +146,12 @@ async fn spawn_verification_task(
     payload: NewBuild,
     uuid: Uuid,
     webhook_url: Option<String>,
+    permit: OwnedSemaphorePermit,
 ) {
     info!("Verification task spawned with UUID: {}", uuid);
     tokio::spawn(async move {
         info!("Spawning verification task with uuid: {}", uuid);
-        build::execute(uuid, payload, state, webhook_url).await;
+        build::execute(uuid, payload, state, webhook_url, permit).await;
     });
 }
 
