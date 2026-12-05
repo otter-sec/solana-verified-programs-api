@@ -1,6 +1,7 @@
 //! Spawning and lifecycle of `solana-verify` builds.
 
 pub mod logs;
+mod output;
 
 use crate::{
     api::responses::VerificationWebhookPayload,
@@ -18,9 +19,13 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{io::AsyncWriteExt, process::Command};
+use tokio::process::Command;
 use tracing::{error, info};
 use uuid::Uuid;
+
+const MAX_BUILD_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
+const LOG_PERSIST_TIMEOUT: Duration = Duration::from_secs(30);
+const ERROR_SUMMARY_CHARS: usize = 1024;
 
 const WEBHOOK_RETRIES: u32 = 3;
 const WEBHOOK_RETRY_DELAY: Duration = Duration::from_millis(2000);
@@ -52,34 +57,32 @@ pub async fn run_build(
     );
 
     let mut cmd = build_command(&params, rpc_url);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ApiError::Build(format!("spawn solana-verify: {e}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(b"n\n")
-            .await
-            .map_err(|e| ApiError::Build(format!("write to solana-verify stdin: {e}")))?;
-    }
-    let output = child
-        .wait_with_output()
-        .await
-        .map_err(|e| ApiError::Build(format!("wait solana-verify: {e}")))?;
+    let output = output::run(&mut cmd, MAX_BUILD_OUTPUT_BYTES).await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
 
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if let Some(error) = output_failure(&output, rpc_url) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let persist = async {
+            if let Err(e) =
+                build_logs::write_logs(&stderr, &stdout, &log_id, rpc_url, output.truncated).await
+            {
+                error!("write build logs: {}", e);
+            }
+            if let Err(e) = db
+                .insert_build_log(build_id, &params.program_id, &log_id)
+                .await
+            {
+                error!("insert build log row: {}", e);
+            }
+        };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if let Err(e) = build_logs::write_logs(&stderr, &stdout, &log_id, rpc_url).await {
-            error!("write build logs: {}", e);
-        }
-        if let Err(e) = db
-            .insert_build_log(build_id, &params.program_id, &log_id)
+        if tokio::time::timeout(LOG_PERSIST_TIMEOUT, persist)
             .await
+            .is_err()
         {
-            error!("insert build log row: {}", e);
+            error!(%build_id, "timed out persisting build logs");
         }
-        return Err(ApiError::Build(stdout));
+        return Err(error);
     }
 
     let on_chain_hash =
@@ -308,9 +311,93 @@ pub fn sanitize_build_paths(params: &NewBuild) -> Result<NewBuild> {
     Ok(params)
 }
 
+fn output_failure(output: &output::BuildOutput, rpc_url: &str) -> Option<ApiError> {
+    if output.truncated {
+        return Some(ApiError::Build(format!("build output exceeded {MAX_BUILD_OUTPUT_BYTES} byte limit (solana-verify exited with {}); captured logs are truncated", output.status)));
+    }
+    (!output.status.success()).then(|| {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let summary: String = build_logs::sanitize_log_content(&stdout, rpc_url, false)
+            .chars()
+            .take(ERROR_SUMMARY_CHARS)
+            .collect();
+
+        ApiError::Build(format!(
+            "solana-verify exited with {} : {summary}",
+            output.status
+        ))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn capture_script(script: &str, args: &[&str]) -> output::BuildOutput {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script, "verification-test"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            output::run(&mut cmd, MAX_BUILD_OUTPUT_BYTES),
+        )
+        .await
+        .expect("test process must finish")
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn successful_process_with_matching_hashes_is_rejected_when_truncated() {
+        let hash = "a".repeat(64);
+        let bytes = (MAX_BUILD_OUTPUT_BYTES + 1).to_string();
+        let output = capture_script(
+            "printf 'On-chain Program Hash: %s\nExecutable Program Hash from repo: %s\n' \"$1\" \"$1\"; head -c \"$2\" /dev/zero; exit 0",
+            &[&hash, &bytes],
+        )
+        .await;
+        assert!(output.status.success());
+        assert!(output.truncated);
+        assert_eq!(
+            output.stdout.len() + output.stderr.len(),
+            MAX_BUILD_OUTPUT_BYTES
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            extract_hash_with_prefix(&stdout, "On-chain Program Hash:"),
+            Some(hash.clone())
+        );
+        assert_eq!(
+            extract_hash_with_prefix(&stdout, "Executable Program Hash from repo:"),
+            Some(hash)
+        );
+        let error = output_failure(&output, "https://rpc.example")
+            .unwrap()
+            .to_string();
+        assert!(error.contains("truncated"));
+        assert!(error.contains("exit status: 0"));
+    }
+
+    #[tokio::test]
+    async fn stdout_failure_summary_redacts_before_unicode_character_limit() {
+        let rpc = "https://private.example/key=secret";
+        let prefix = "é".repeat(ERROR_SUMMARY_CHARS - 25);
+        let text = format!("{prefix}{rpc}");
+        let output = capture_script("printf '%s' \"$1\"; exit 5", &[&text]).await;
+        assert!(!output.truncated);
+        let error = output_failure(&output, rpc).unwrap().to_string();
+        assert!(error.contains("exit status: 5"));
+        assert!(error.ends_with(&format!("{prefix}https://api.mainnet-beta.")));
+        assert!(!error.contains("private.example"));
+        assert!(!error.contains("key=secret"));
+        assert!(error.chars().count() <= ERROR_SUMMARY_CHARS + 100);
+
+        let success = capture_script("printf 'normal output'; exit 0", &[]).await;
+        assert!(output_failure(&success, rpc).is_none());
+    }
 
     #[test]
     fn extracts_prefixed_hash() {

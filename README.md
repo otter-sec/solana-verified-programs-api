@@ -105,6 +105,8 @@ curl https://verify.osec.io/resolve-hash/29e7713aa3c48e242e2847bc031fe2a03eb61aa
 
 ### Security
 
+Each verification build retains at most 10 Mb of stdout/stderr combined. After the cap, the API keeps draining both pipes and discards the rest so the child cannot block on a full buffer. Discarding any output fails the build (even on exit 0). Failure logs redact the configured RPC URL, and log persistance is capped at 30 seconds. This does not add build timouts, concurrency limits, or container cleanup, a build that never exits can still run indefinitely.
+
 To mitigate against false verification results (`matches_deployed` being incorrect), program upgrades are listened for via a Helius webhook to keep `on_chain_hash` in sync. All programs are also fetched every ~5 minutes in case a webhook is missed or a program is closed.
 
 ## Otter Verify PDA Worker
