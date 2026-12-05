@@ -8,7 +8,7 @@ use crate::{
     api::responses::{BackgroundJobHealth, BackgroundJobStatus},
     build,
     db::NewBuild,
-    errors::Result,
+    errors::{ApiError, Result},
     onchain::{get_otter_verify_params, snapshot_programs},
     state::AppState,
     types::Address,
@@ -107,6 +107,9 @@ pub async fn run_once(state: &AppState) -> Result<()> {
 /// stays flagged for the next cycle. The flag is cleared per program once
 /// handled, so a still-broken program isn't re-examined until it drifts again.
 async fn drain_reverify_queue(state: &AppState) {
+    if state.build_slots.available_permits() == 0 {
+        return;
+    }
     let cap = state.max_reverifies_per_sweep as i64;
     let candidates = match state.db.pending_reverify_candidates(cap).await {
         Ok(c) => c,
@@ -117,8 +120,10 @@ async fn drain_reverify_queue(state: &AppState) {
     };
 
     for (program_id, authority) in candidates {
-        if let Err(e) = reverify_one(state, &program_id, authority).await {
-            error!("sweep: reverify {}: {}", program_id, e);
+        match reverify_one(state, &program_id, authority).await {
+            Err(ApiError::NoBuildCapacity) => break,
+            Err(error) => error!("sweep: reverify {}: {}", program_id, error),
+            Ok(()) => {}
         }
         // Clear regardless of outcome -- only a fresh drift re-queues it.
         if let Err(e) = state.db.clear_pending_reverify(&program_id).await {
@@ -135,6 +140,7 @@ async fn reverify_one(
     program_id: &Address,
     authority: Option<String>,
 ) -> Result<()> {
+    let permit = build::try_admit(&state.build_slots)?;
     // signer=None -> tries the authority, then the whitelisted SIGNER_KEYS.
     let (otter_params, _) =
         match get_otter_verify_params(&state.rpc, &program_id.to_string(), None, authority).await {
@@ -154,11 +160,7 @@ async fn reverify_one(
         return Ok(());
     }
 
-    let build_id = state.db.insert_build(&new_build).await?;
+    let build_id = build::start_admitted(state.clone(), new_build, None, permit).await?;
     info!("sweep: re-verifying {} (build {})", program_id, build_id);
-    let task_state = state.clone();
-    tokio::spawn(async move {
-        build::execute(build_id, new_build, task_state, None).await;
-    });
     Ok(())
 }

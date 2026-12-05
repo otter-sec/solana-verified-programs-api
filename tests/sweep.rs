@@ -326,3 +326,52 @@ async fn sweep_preserves_recovered_authority_for_frozen_program() {
     let state = db.get_program_state(&addr).await.unwrap().unwrap();
     assert!(state.is_frozen, "still frozen");
 }
+
+#[tokio::test]
+async fn saturated_build_capacity_leaves_reverification_pending() {
+    let (db, mut state, rpc, _pg) = boot_for_sweep().await;
+    state.max_reverifies_per_sweep = 5;
+    let program_id = Pubkey::new_unique();
+    let address = Address(program_id);
+    let pda = program_data_pda(&program_id);
+    let bytecode = b"pending program bytecode";
+    let hash = compute_program_hash(bytecode);
+    db.unverify_program(&address, &hash).await.unwrap();
+    rpc.expect_get_multiple_accounts_for(
+        &[program_id],
+        vec![Some(account_value(
+            &bpf_loader_upgradeable::ID,
+            &program_account_bytes(&pda),
+            1_000_000,
+        ))],
+    )
+    .await;
+    rpc.expect_get_multiple_accounts_for(
+        &[pda],
+        vec![Some(account_value(
+            &bpf_loader_upgradeable::ID,
+            &program_data_account_bytes(123, Some(&Pubkey::new_unique()), bytecode),
+            1_000_000,
+        ))],
+    )
+    .await;
+    let _occupied = state
+        .build_slots
+        .clone()
+        .acquire_many_owned(2)
+        .await
+        .unwrap();
+    sweep::run_once(&state).await.unwrap();
+    let pending: bool =
+        sqlx::query_scalar("SELECT pending_reverify FROM program_state WHERE program_id = $1")
+            .bind(address)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert!(pending);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM builds")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}

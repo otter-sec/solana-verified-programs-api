@@ -20,6 +20,9 @@ pub enum ApiError {
     #[error("{0}")]
     BadRequest(String),
 
+    #[error("Build capacity is full; try again later.")]
+    NoBuildCapacity,
+
     /// Missing -- 404.
     #[error("{0}")]
     NotFound(String),
@@ -87,6 +90,7 @@ impl ApiError {
         match self {
             ApiError::BadRequest(_) | ApiError::ParsePubkeyError(_) => StatusCode::BAD_REQUEST,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
+            ApiError::NoBuildCapacity => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
