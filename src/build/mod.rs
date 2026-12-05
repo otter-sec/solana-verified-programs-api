@@ -28,6 +28,8 @@ use uuid::Uuid;
 const MAX_BUILD_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
 const LOG_PERSIST_TIMEOUT: Duration = Duration::from_secs(30);
 const ERROR_SUMMARY_CHARS: usize = 1024;
+const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 
 const WEBHOOK_RETRIES: u32 = 3;
 const WEBHOOK_RETRY_DELAY: Duration = Duration::from_millis(2000);
@@ -59,14 +61,20 @@ pub async fn run_build(
     );
 
     let mut cmd = build_command(&params, rpc_url);
-    let output = output::run(&mut cmd, MAX_BUILD_OUTPUT_BYTES).await?;
+    let output = output::run(&mut cmd, MAX_BUILD_OUTPUT_BYTES, BUILD_TIMEOUT).await?;
     let stdout = String::from_utf8_lossy(&output.stdout);
 
     if let Some(error) = output_failure(&output, rpc_url) {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let persist = async {
-            if let Err(e) =
-                build_logs::write_logs(&stderr, &stdout, &log_id, rpc_url, output.truncated).await
+            if let Err(e) = build_logs::write_logs(
+                &stderr,
+                &stdout,
+                &log_id,
+                rpc_url,
+                output.truncated || output.timed_out,
+            )
+            .await
             {
                 error!("write build logs: {}", e);
             }
@@ -314,6 +322,12 @@ pub fn sanitize_build_paths(params: &NewBuild) -> Result<NewBuild> {
 }
 
 fn output_failure(output: &output::BuildOutput, rpc_url: &str) -> Option<ApiError> {
+    if output.timed_out {
+        return Some(ApiError::Build(format!(
+            "solana-verify did not finish within {} seconds and was killed; captured logs are partial",
+            BUILD_TIMEOUT.as_secs()
+        )));
+    }
     if output.truncated {
         return Some(ApiError::Build(format!("build output exceeded {MAX_BUILD_OUTPUT_BYTES} byte limit (solana-verify exited with {}); captured logs are truncated", output.status)));
     }
@@ -345,11 +359,43 @@ mod tests {
             .kill_on_drop(true);
         tokio::time::timeout(
             Duration::from_secs(5),
-            output::run(&mut cmd, MAX_BUILD_OUTPUT_BYTES),
+            output::run(&mut cmd, MAX_BUILD_OUTPUT_BYTES, BUILD_TIMEOUT),
         )
         .await
         .expect("test process must finish")
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn timed_out_build_is_rejected_even_with_matching_hashes() {
+        let hash = "a".repeat(64);
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf 'On-chain Program Hash: %s\nExecutable Program Hash from repo: %s\n' \"$1\" \"$1\"; exec sleep 60",
+            "verification-test",
+            &hash,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            output::run(&mut cmd, MAX_BUILD_OUTPUT_BYTES, Duration::from_millis(300)),
+        )
+        .await
+        .expect("time limit must end the build")
+        .unwrap();
+        assert!(output.timed_out);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            extract_hash_with_prefix(&stdout, "Executable Program Hash from repo:"),
+            Some(hash)
+        );
+        let error = output_failure(&output, "https://rpc.example")
+            .expect("timed-out build must fail")
+            .to_string();
+        assert!(error.contains("did not finish within"), "{error}");
     }
 
     #[tokio::test]

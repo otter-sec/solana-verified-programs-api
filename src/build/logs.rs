@@ -282,7 +282,11 @@ mod tests {
                     .kill_on_drop(true);
                 let output = tokio::time::timeout(
                     Duration::from_secs(5),
-                    crate::build::output::run(&mut cmd, "connecting ".len() + cut),
+                    crate::build::output::run(
+                        &mut cmd,
+                        "connecting ".len() + cut,
+                        Duration::from_secs(60),
+                    ),
                 )
                 .await
                 .unwrap()

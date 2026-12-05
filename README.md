@@ -109,7 +109,9 @@ Each verification build retains at most 10 MiB of stdout/stderr combined. After 
 
 Each API instance admits at most two verification jobs across synchronous requests, asynchronous requests, PDA events, and sweep re-verification. Verification requests that need a new build receive HTTP 503 when capacity is full; there is no in-memory waiting queue. PDA and sweep re-verification stays pending for a later sweep when capacity is unavailable. Admitted jobs own their slot through insertion, execution, and finalization, so disconnecting an HTTP client does not cancel the job or free its slot. Successful and failed jobs both release their slot when finished.
 
-This bounds retained build output and the number of admitted jobs per API instance. It does not add build timeouts or guaranteed process/container cleanup. A build that never finishes can occupy a slot indefinitely. Build-container memory, CPU, disk quotas, and cleanup across API restarts require separate worker/deployment controls.
+Each `solana-verify` run has a 30-minute wall-clock limit. `solana-verify` runs in its own process group; when the limit is reached, or the build is abandoned for any other reason, the whole group (including `git` and the `docker` client) is killed with SIGKILL. Processes left in the group when `solana-verify` itself exits are killed the same way. A timed-out build then fails, even if partial output contains matching hashes. Partial logs are kept, with the RPC URL redacted, and the slot is released.
+
+Killing the `docker` client does not stop a container that the Docker daemon has already started, so a timed-out build container can keep running after its slot is released. Build-container memory, CPU, disk quotas, container cleanup, and cleanup across API restarts require separate worker/deployment controls.
 
 To mitigate against false verification results (`matches_deployed` being incorrect), program upgrades are listened for via a Helius webhook to keep `on_chain_hash` in sync. All programs are also fetched every ~5 minutes in case a webhook is missed or a program is closed.
 
