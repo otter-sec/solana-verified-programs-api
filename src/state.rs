@@ -6,10 +6,14 @@ use crate::db::DbClient;
 use axum::extract::FromRef;
 use solana_client::nonblocking::rpc_client::RpcClient;
 use std::sync::{atomic::AtomicI64, Arc};
+use tokio::sync::Semaphore;
+
+const MAX_CONCURRENT_BUILDS: usize = 2;
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: DbClient,
+    pub build_slots: Arc<Semaphore>,
     pub rpc: Arc<RpcClient>,
     /// Used by `solana-verify` invocations + log redaction.
     pub rpc_url: Arc<str>,
@@ -36,6 +40,7 @@ impl AppState {
     ) -> Self {
         Self {
             db,
+            build_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_BUILDS)),
             rpc: Arc::new(RpcClient::new(rpc_url.to_string())),
             rpc_url: rpc_url.into(),
             auth_secret: auth_secret.into(),

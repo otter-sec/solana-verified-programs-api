@@ -568,8 +568,8 @@ impl DbClient {
     /// sweep's own drift check wouldn't catch it -- the flag is the backstop.
     pub async fn unverify_program(&self, program_id: &Address, on_chain_hash: &str) -> Result<()> {
         sqlx::query(
-            "INSERT INTO program_state (program_id, on_chain_hash, last_checked)
-             VALUES ($1, $2, NOW())
+            "INSERT INTO program_state (program_id, on_chain_hash, last_checked, pending_reverify)
+             VALUES ($1, $2, NOW(), TRUE)
              ON CONFLICT (program_id) DO UPDATE
              SET on_chain_hash = EXCLUDED.on_chain_hash,
                  last_checked = NOW(),
