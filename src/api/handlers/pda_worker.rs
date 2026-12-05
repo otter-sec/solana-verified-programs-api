@@ -105,8 +105,18 @@ async fn process_otter_verify_instruction(
             }
         };
         let new_build = NewBuild::from(&otter_build_params);
-        let _ = process_verification(state, new_build, None).await;
-        info!("Re-verification triggered for program {}", program_id);
+        let (status, _) = process_verification(state, new_build, None).await;
+        if status == axum::http::StatusCode::SERVICE_UNAVAILABLE {
+            info!(
+                "Build capacity full; program {} remains pending for the sweep",
+                program_id
+            );
+        } else {
+            info!(
+                "Re-verification returned {} for program {}",
+                status, program_id
+            );
+        }
     } else {
         info!("Program {} has not been upgraded", program_id);
     }

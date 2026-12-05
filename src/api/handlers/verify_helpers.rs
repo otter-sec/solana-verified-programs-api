@@ -117,6 +117,23 @@ pub fn create_internal_error() -> (StatusCode, Json<ApiResponse>) {
     )
 }
 
+pub(crate) fn admit_build(
+    state: &AppState,
+) -> Result<tokio::sync::OwnedSemaphorePermit, (StatusCode, Json<ApiResponse>)> {
+    crate::build::try_admit(&state.build_slots).map_err(|error| {
+        (
+            error.status(),
+            Json(
+                ErrorResponse {
+                    status: Status::Error,
+                    error: error.to_string(),
+                }
+                .into(),
+            ),
+        )
+    })
+}
+
 /// Inserts the build row and returns its UUID. Caller must set
 /// `params.signer` first.
 pub async fn create_and_insert_build(
