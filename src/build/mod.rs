@@ -43,7 +43,7 @@ pub async fn run_build(
     db: &DbClient,
     rpc_url: &str,
 ) -> Result<VerifyOutcome> {
-    let params = sanitize_build_paths(params)?;
+    let params = validate_build_params(params)?;
     let log_id = Uuid::new_v4().to_string();
     info!(
         program = %params.program_id,
@@ -113,9 +113,6 @@ fn build_command(p: &NewBuild, rpc_url: &str) -> Command {
     }
     if let Some(lib) = &p.lib_name {
         cmd.arg("--library-name").arg(lib);
-    }
-    if let Some(img) = &p.base_docker_image {
-        cmd.arg("--base-image").arg(img);
     }
     if let Some(sbf_args) = &p.cargo_build_sbf_args {
         cmd.arg(format!("--cargo-build-sbf-args={sbf_args}"));
@@ -289,8 +286,13 @@ pub fn sanitize_relative_path(path: &str) -> Result<String> {
     Ok(normal.to_string_lossy().into_owned())
 }
 
-/// Sanitizes paths, maps legacy `mount_path` into `workspace_path`, and drops mount.
-pub fn sanitize_build_paths(params: &NewBuild) -> Result<NewBuild> {
+/// rejects custom images and normalizes repository-relative build paths.
+pub fn validate_build_params(params: &NewBuild) -> Result<NewBuild> {
+    if params.base_docker_image.is_some() {
+        return Err(ApiError::BadRequest(
+            "Custom build images are not supported; remove --base=image/-b from the PDA build arguments to use an approved toolchain image.".into(),
+        ));
+    }
     let mut params = params.clone();
     if let Some(mp) = params.mount_path.take() {
         let sanitized = sanitize_relative_path(&mp)?;
@@ -355,7 +357,7 @@ mod tests {
 
     #[test]
     fn discards_empty_paths() {
-        let sanitized = sanitize_build_paths(&NewBuild {
+        let sanitized = validate_build_params(&NewBuild {
             mount_path: Some(".".into()),
             workspace_path: Some("".into()),
             ..sample_build()
@@ -367,7 +369,7 @@ mod tests {
 
     #[test]
     fn remaps_mount_path_to_workspace_when_unset() {
-        let sanitized = sanitize_build_paths(&NewBuild {
+        let sanitized = validate_build_params(&NewBuild {
             mount_path: Some("./programs/foo".into()),
             ..sample_build()
         })
@@ -378,7 +380,7 @@ mod tests {
 
     #[test]
     fn keeps_workspace_and_drops_mount_when_both_set() {
-        let sanitized = sanitize_build_paths(&NewBuild {
+        let sanitized = validate_build_params(&NewBuild {
             mount_path: Some("programs/foo".into()),
             workspace_path: Some("packages/bar".into()),
             ..sample_build()

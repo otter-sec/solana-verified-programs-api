@@ -146,7 +146,7 @@ async fn reverify_one(
             }
         };
 
-    let new_build = NewBuild::from(&otter_params);
+    let new_build = build::validate_build_params(&NewBuild::from(&otter_params))?;
 
     // Skip if these params were already built (any status, incl. failed):
     // covers the unchanged-PDA case and avoids retrying failures.
