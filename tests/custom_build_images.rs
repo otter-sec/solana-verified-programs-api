@@ -241,6 +241,15 @@ async fn unapproved_image_builds_are_untrusted_and_approved_images_can_be_rechec
 
             let (_, list) = get(app.clone(), "/verified-programs").await;
             assert_eq!(list["meta"]["total"], u64::from(trusted), "{image:?}");
+            let (status, by_signer) = get(app.clone(), &format!("/status-all/{program}")).await;
+            assert_eq!(status, StatusCode::OK);
+            let entries = by_signer.as_array().unwrap();
+            assert_eq!(entries.len(), usize::from(trusted), "{image:?}");
+            if trusted {
+                assert_eq!(entries[0]["is_verified"], true);
+                assert_eq!(entries[0]["signer"], params.signer.to_string());
+            }
+
             let (_, all) = get(app, "/verified-programs-status").await;
             let listed = all["data"]
                 .as_array()
@@ -258,4 +267,51 @@ async fn unapproved_image_builds_are_untrusted_and_approved_images_can_be_rechec
             assert_eq!(stored_row.executable_hash.as_deref(), Some(hash.as_str()));
         }
     }
+}
+
+#[tokio::test]
+async fn status_all_excludes_unapproved_images_before_selecting_per_signer() {
+    let rpc = MockRpc::start().await;
+    let params = build_pda(&rpc, &[]).await;
+    let (app, db, _pg) = boot_with_rpc(&rpc.uri()).await;
+    let program = Address(params.address);
+    let on_chain_hash = compute_program_hash(b"deployed program");
+    db.upsert_program_state(
+        &program,
+        &ProgramOnchainState {
+            authority: Some(params.signer.to_string()),
+            is_frozen: false,
+            is_closed: false,
+            executable_hash: Some(on_chain_hash.clone()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let approved = NewBuild::from(&params);
+    let approved_id = db.insert_build(&approved).await.unwrap();
+    let old_hash = "b".repeat(64);
+    db.mark_build_completed(approved_id, &program, &old_hash)
+        .await
+        .unwrap();
+    let forged = NewBuild {
+        repository: "https://github.com/example/forged".into(),
+        base_docker_image: Some("example/builder:latest".into()),
+        ..approved.clone()
+    };
+    let forged_id = db.insert_build(&forged).await.unwrap();
+    db.mark_build_completed(forged_id, &program, &on_chain_hash)
+        .await
+        .unwrap();
+
+    let (status, body) = get(app, &format!("/status-all/{program}")).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = body.as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["is_verified"], false);
+    assert_eq!(entries[0]["executable_hash"], old_hash);
+    assert!(entries[0]["repo_url"]
+        .as_str()
+        .unwrap()
+        .starts_with(&approved.repository));
 }

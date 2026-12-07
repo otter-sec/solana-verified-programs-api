@@ -401,9 +401,9 @@ impl DbClient {
     }
 
     /// One row per signer, preferring their build whose `executable_hash`
-    /// matches the on-chain hash (verified), else the most recent. Hash-less
-    /// builds are skipped. The returned rows are ordered with verified builds
-    /// first, then by signer for stable output.
+    /// matches the on-chain hash (verified), else the most recent. Builds without
+    /// hashes or with unapproved images are skipped. Results put verified builds
+    /// first, then sort by signer.
     pub async fn get_all_verification_info(
         &self,
         program_id: Address,
@@ -415,6 +415,7 @@ impl DbClient {
                  SELECT DISTINCT ON (signer) * FROM builds
                  WHERE program_id = $1 AND status = 'completed'
                    AND executable_hash IS NOT NULL
+                   AND (base_docker_image IS NULL OR base_docker_image = ANY($3))
                  ORDER BY signer,
                           COALESCE(executable_hash = $2::text, false) DESC,
                           completed_at DESC NULLS LAST
@@ -425,6 +426,7 @@ impl DbClient {
         )
         .bind(program_id)
         .bind(&on_chain_hash)
+        .bind(approved_image_refs())
         .fetch_all(&self.pool)
         .await?;
 
