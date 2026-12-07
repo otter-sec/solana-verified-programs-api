@@ -17,25 +17,20 @@ static ALLOWLIST: LazyLock<Allowlist> = LazyLock::new(|| {
     serde_json::from_str(include_str!("image_allowlist.json")).expect("valid build-image allowlist")
 });
 
-/// Every image reference treated as approved when deciding whether a stored
-/// build is trusted. Includes the tag, tag+digest and `docker.io/` forms that
-/// rows stored before tags were pinned to digests.
-pub(crate) fn approved_refs() -> &'static [String] {
-    static REFS: LazyLock<Vec<String>> = LazyLock::new(|| {
-        let allowlist = &*ALLOWLIST;
-        let mut refs = vec![allowlist.legacy_image.clone()];
-        for (version, digest) in &allowlist.images {
-            refs.push(format!("{REPOSITORY}@{digest}"));
-            refs.push(format!("{REPOSITORY}:{version}"));
-            refs.push(format!("{REPOSITORY}:{version}@{digest}"));
-        }
-        let prefixed: Vec<_> = refs.iter().map(|r| format!("docker.io/{r}")).collect();
-        refs.extend(prefixed);
-        refs
-    });
-    &REFS
+const OTTERSEC_ANCHOR: &str = "quay.io/ottersec/anchor";
+
+fn is_trusted_for_new_builds(image: &str) -> bool {
+    image.starts_with("solanafoundation/")
+        || image == OTTERSEC_ANCHOR
+        || image.starts_with("quay.io/ottersec/anchor:")
+        || image.starts_with("quay.io/ottersec/anchor@")
 }
 
+/// Resolves a PDA `--base-image` for a **new** hosted build.
+///
+/// - Pinned `solana-verifiable-build` versions become `@sha256:…` digests.
+/// - Other `solanafoundation/*` and `quay.io/ottersec/anchor` images are accepted as given.
+/// - Historical status is not filtered by image; this gate is admit-only.
 pub(super) fn resolve(image: &str) -> Result<String> {
     let allowlist = &*ALLOWLIST;
     let image = image.strip_prefix("docker.io/").unwrap_or(image);
@@ -57,8 +52,11 @@ pub(super) fn resolve(image: &str) -> Result<String> {
             return Ok(format!("{REPOSITORY}@{digest}"));
         }
     }
+    if is_trusted_for_new_builds(image) {
+        return Ok(image.into());
+    }
     Err(ApiError::BadRequest(
-        "Build image is not approved; use a supported official version or an approved image digest, or remove --base-image / -b to use the default toolchain image.".into(),
+        "Build image is not approved; use a solanafoundation image or quay.io/ottersec/anchor, or remove --base-image / -b to use the default toolchain image.".into(),
     ))
 }
 
@@ -82,47 +80,36 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_images_and_misleading_names() {
+    fn accepts_trusted_org_images_for_new_builds() {
+        for image in [
+            "solanafoundation/anchor:v0.31.1".into(),
+            "docker.io/solanafoundation/anchor:v0.32.1".into(),
+            "quay.io/ottersec/anchor:v1.2.2".into(),
+            format!("{OTTERSEC_ANCHOR}@{DIGEST}"),
+            format!("{REPOSITORY}:latest"),
+            format!("{REPOSITORY}@sha256:{}", "a".repeat(64)),
+        ] {
+            let resolved = resolve(&image).unwrap();
+            assert!(!resolved.starts_with("docker.io/"), "{image}");
+        }
+    }
+
+    #[test]
+    fn rejects_untrusted_images_for_new_builds() {
         for image in [
             String::new(),
             "4.1.0".into(),
-            format!("{REPOSITORY}:latest"),
-            format!("{REPOSITORY}:999.0.0"),
-            format!("{REPOSITORY}:4.1.1@{DIGEST}"),
-            format!("{REPOSITORY}@sha256:{}", "a".repeat(64)),
+            "ellipsislabs/solana:1.16.10".into(),
+            "quay.io/ottersec/other:v1.2.2".into(),
+            "quay.io/ottersec/anchor-extra:v1.2.2".into(),
             format!("attacker/build@{DIGEST}"),
-            format!("{REPOSITORY}-fake:4.1.0"),
             format!("evil.example/{REPOSITORY}:4.1.0"),
+            "ghcr.io/fragmetric-labs/solana-anchor:v0.32.1".into(),
         ] {
             assert!(
                 matches!(resolve(&image), Err(ApiError::BadRequest(_))),
                 "accepted {image}"
             );
-        }
-    }
-
-    #[test]
-    fn approved_refs_cover_every_accepted_image() {
-        let refs = approved_refs();
-        for (version, digest) in &ALLOWLIST.images {
-            for image in [
-                format!("{REPOSITORY}:{version}"),
-                format!("docker.io/{REPOSITORY}:{version}"),
-                format!("{REPOSITORY}@{digest}"),
-                format!("{REPOSITORY}:{version}@{digest}"),
-            ] {
-                assert!(resolve(&image).is_ok(), "{image}");
-                assert!(refs.contains(&image), "missing {image}");
-            }
-        }
-        assert!(refs.contains(&ALLOWLIST.legacy_image));
-        for image in [
-            format!("{REPOSITORY}:latest"),
-            format!("{REPOSITORY}@sha256:{}", "a".repeat(64)),
-            "example/builder:latest".into(),
-            String::new(),
-        ] {
-            assert!(!refs.contains(&image), "approved {image}");
         }
     }
 

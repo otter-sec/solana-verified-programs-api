@@ -3,8 +3,6 @@
 mod images;
 pub mod logs;
 
-pub(crate) use images::approved_refs as approved_image_refs;
-
 use crate::{
     api::responses::VerificationWebhookPayload,
     build::logs as build_logs,
@@ -366,6 +364,9 @@ mod tests {
         for image in [
             "example/builder:latest",
             "example/builder@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ellipsislabs/solana:1.16.10",
+            "quay.io/ottersec/other:v1.2.2",
+            "ghcr.io/fragmetric-labs/solana-anchor:v0.32.1",
             "",
         ] {
             let params = NewBuild {
@@ -396,6 +397,21 @@ mod tests {
             validate_build_params(&params).unwrap().base_docker_image,
             params.base_docker_image
         );
+    }
+
+    #[test]
+    fn trusted_org_images_are_accepted_as_given() {
+        for image in [
+            "solanafoundation/anchor:v0.31.1",
+            "quay.io/ottersec/anchor:v1.2.2",
+        ] {
+            let params = validate_build_params(&NewBuild {
+                base_docker_image: Some(image.into()),
+                ..sample_build()
+            })
+            .unwrap();
+            assert_eq!(params.base_docker_image.as_deref(), Some(image));
+        }
     }
 
     #[test]
