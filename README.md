@@ -105,7 +105,11 @@ curl https://verify.osec.io/resolve-hash/29e7713aa3c48e242e2847bc031fe2a03eb61aa
 
 ### Security
 
-Hosted verification rejects custom build images supplied through PDA arguments (`--base-image` or `-b`). Remove these overrides to use the verifier's default digest-pinned toolchain images. Existing verification records remain visible, but verification requests and automatic re-verification require removing any custom image override first, including overrides naming official images.
+Hosted verification accepts explicit build images (`--base-image` or `-b`) only from the pinned verifier's approved image list. Supported version tags such as `solanafoundation/solana-verifiable-build:4.1.0` are resolved to approved SHA-256 digests before storage and execution; approved digest references are accepted too. The optional `docker.io/` prefix is supported. Unknown images, unapproved digests, and tags such as `latest` are rejected. Omitting the image keeps the verifier's default image selection.
+
+The allowlist is generated from the `IMAGE_MAP` and legacy BPF image in the release pinned by `install-verify.sh`. Run `python3 scripts/update_build_images.py` when updating that release, and review the resulting digest changes. CI checks that the allowlist version matches the verifier pin. Builds do not fetch this list at runtime.
+
+Existing verification records remain visible. A historical tag-based record is not reused for a new digest-pinned request; it may require a fresh build. Unapproved image overrides must be removed or replaced before re-verification. Historical custom-image results still require a separate audit.
 
 To mitigate against false verification results (`matches_deployed` being incorrect), program upgrades are listened for via a Helius webhook to keep `on_chain_hash` in sync. All programs are also fetched every ~5 minutes in case a webhook is missed or a program is closed.
 

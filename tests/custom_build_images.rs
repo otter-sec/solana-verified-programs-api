@@ -95,7 +95,7 @@ async fn verification_endpoints_reject_pda_image_overrides_before_insertion() {
             });
             let (status, body) = post(app, endpoint, &payload.to_string()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint}: {body}");
-            assert!(body["error"].as_str().unwrap().contains("Custom build images"));
+            assert!(body["error"].as_str().unwrap().contains("Build image is not approved"));
             assert_no_builds(&db).await;
         }
     }
@@ -159,16 +159,18 @@ async fn pda_worker_build_path_rejects_custom_image_before_insertion() {
 }
 
 #[tokio::test]
-async fn existing_results_stay_visible_but_custom_image_rechecks_are_rejected() {
+async fn existing_results_stay_visible_and_approved_images_can_be_rechecked() {
     for endpoint in ["/verify", "/verify-with-signer", "/verify_sync"] {
-        for custom_image in [false, true] {
+        for image in [
+            None,
+            Some("example/builder:latest"),
+            Some("solanafoundation/solana-verifiable-build:4.1.0"),
+            Some("docker.io/solanafoundation/solana-verifiable-build@sha256:6468b89ae21d87b8eb002f894ac3f3442dbd8bcf5ea93414051e96e00d03b5ab"),
+        ] {
             let rpc = MockRpc::start().await;
-            let args: &[&str] = if custom_image {
-                &["--base-image", "example/builder:latest"]
-            } else {
-                &[]
-            };
-            let params = build_pda(&rpc, args).await;
+            let args = image.map(|image| vec!["--base-image", image]).unwrap_or_default();
+            let params = build_pda(&rpc, &args).await;
+            let unapproved = image == Some("example/builder:latest");
             let (app, db, _pg) = boot_with_rpc(&rpc.uri()).await;
             let program = Address(params.address);
             let hash = compute_program_hash(b"deployed program");
@@ -183,7 +185,13 @@ async fn existing_results_stay_visible_but_custom_image_rechecks_are_rejected() 
             )
             .await
             .unwrap();
-            let build_id = db.insert_build(&NewBuild::from(&params)).await.unwrap();
+            let raw_build = NewBuild::from(&params);
+            let saved_build = if unapproved {
+                raw_build
+            } else {
+                build::validate_build_params(&raw_build).unwrap()
+            };
+            let build_id = db.insert_build(&saved_build).await.unwrap();
             db.mark_build_completed(build_id, &program, &hash)
                 .await
                 .unwrap();
@@ -196,7 +204,7 @@ async fn existing_results_stay_visible_but_custom_image_rechecks_are_rejected() 
                 "signer": params.signer.to_string(),
             });
             let (status, body) = post(app.clone(), endpoint, &payload.to_string()).await;
-            if custom_image {
+            if unapproved {
                 assert_eq!(status, StatusCode::BAD_REQUEST);
             } else {
                 assert_eq!(status, StatusCode::OK, "{body}");
@@ -215,7 +223,7 @@ async fn existing_results_stay_visible_but_custom_image_rechecks_are_rejected() 
                 stored.status,
                 verified_programs_api::db::JobStatus::Completed
             );
-            assert_eq!(stored.base_docker_image.is_some(), custom_image);
+            assert_eq!(stored.base_docker_image, saved_build.base_docker_image);
             assert_eq!(stored.executable_hash.as_deref(), Some(hash.as_str()));
         }
     }

@@ -723,7 +723,7 @@ pub fn index() -> Json<Value> {
                         "base_image": {
                             "type": "string",
                             "required": false,
-                            "description": "Custom Docker images are not supported by hosted verification"
+                            "description": "Only approved toolchain images are supported; official version tags are pinned to approved digests"
                         },
                         "mount_path": {
                             "type": "string",
