@@ -720,11 +720,6 @@ pub fn index() -> Json<Value> {
                             "required": false,
                             "description": "Use cargo build-bpf instead of cargo build-sbf (required for Anchor programs)"
                         },
-                        "base_image": {
-                            "type": "string",
-                            "required": false,
-                            "description": "Only approved toolchain images are supported; official version tags are pinned to approved digests"
-                        },
                         "mount_path": {
                             "type": "string",
                             "required": false,

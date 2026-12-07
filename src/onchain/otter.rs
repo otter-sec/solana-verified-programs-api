@@ -47,7 +47,7 @@ pub struct OtterBuildParams {
 impl OtterBuildParams {
     /// Checks if the build has BPF flag enabled
     pub fn is_bpf(&self) -> bool {
-        self.args.iter().any(|arg| arg == "--bpf")
+        self.solana_verify_args().iter().any(|arg| arg == "--bpf")
     }
 
     /// Gets the mount path from build arguments
@@ -84,19 +84,33 @@ impl OtterBuildParams {
         self.arg_value("--arch")
     }
 
-    /// Returns the value following `flag` in `args`, or `None` if the flag
-    /// is missing or has no following value (last entry).
+    /// The `solana-verify` arguments: everything before the first `--`.
+    /// What follows `--` belongs to cargo, so flags there (e.g. a `-b`)
+    /// must not be read as `solana-verify` options.
+    fn solana_verify_args(&self) -> &[String] {
+        let end = self
+            .args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(self.args.len());
+        &self.args[..end]
+    }
+
+    /// Returns the value following `flag` in the `solana-verify` arguments,
+    /// or `None` if the flag is missing or has no following value.
     fn arg_value(&self, flag: &str) -> Option<String> {
-        let idx = self.args.iter().position(|a| a == flag)?;
-        self.args.get(idx + 1).cloned()
+        let args = self.solana_verify_args();
+        let idx = args.iter().position(|a| a == flag)?;
+        args.get(idx + 1).cloned()
     }
 
     /// `solana-verify --cargo-build-sbf-args` value
     pub fn get_cargo_build_sbf_args(&self) -> Option<String> {
         const PREFIX: &str = "--cargo-build-sbf-args";
-        for (i, arg) in self.args.iter().enumerate() {
+        let args = self.solana_verify_args();
+        for (i, arg) in args.iter().enumerate() {
             if arg == PREFIX {
-                return self.args.get(i + 1).map(|v| strip_surrounding_quotes(v));
+                return args.get(i + 1).map(|v| strip_surrounding_quotes(v));
             }
             if let Some(value) = arg
                 .strip_prefix(PREFIX)
@@ -291,6 +305,42 @@ mod tests {
             otter.get_cargo_build_sbf_args().as_deref(),
             Some("--tools-version v1.54")
         );
+    }
+
+    #[test]
+    fn flags_after_double_dash_belong_to_cargo() {
+        let otter = OtterBuildParams {
+            address: Pubkey::default(),
+            signer: Pubkey::default(),
+            version: String::new(),
+            git_url: String::new(),
+            commit: String::new(),
+            args: vec![
+                "--library-name".to_string(),
+                "my_program".to_string(),
+                "--".to_string(),
+                "-b".to_string(),
+                "example/builder:latest".to_string(),
+                "--base-image".to_string(),
+                "example/builder:latest".to_string(),
+                "--bpf".to_string(),
+                "--arch".to_string(),
+                "v1".to_string(),
+                "--cargo-build-sbf-args=--tools-version v1.54".to_string(),
+            ],
+            deployed_slot: 0,
+            bump: 0,
+        };
+        assert_eq!(otter.get_library_name().as_deref(), Some("my_program"));
+        assert_eq!(otter.get_base_image(), None);
+        assert!(!otter.is_bpf());
+        assert_eq!(otter.get_arch(), None);
+        assert_eq!(otter.get_cargo_build_sbf_args(), None);
+        assert_eq!(otter.get_cargo_args().unwrap().len(), 8);
+
+        let build = NewBuild::from(&otter);
+        assert_eq!(build.base_docker_image, None);
+        assert!(crate::build::validate_build_params(&build).is_ok());
     }
 
     #[test]
