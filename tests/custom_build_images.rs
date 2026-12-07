@@ -158,19 +158,35 @@ async fn pda_worker_build_path_rejects_custom_image_before_insertion() {
     assert_no_builds(&db).await;
 }
 
+const TAG_4_1_0: &str = "solanafoundation/solana-verifiable-build:4.1.0";
+const DIGEST_4_1_0: &str = "docker.io/solanafoundation/solana-verifiable-build@sha256:6468b89ae21d87b8eb002f894ac3f3442dbd8bcf5ea93414051e96e00d03b5ab";
+
+/// How the seeded completed build row was stored.
+#[derive(Clone, Copy, PartialEq)]
+enum Stored {
+    /// Pinned by `validate_build_params`, as current code stores it.
+    Validated,
+    /// Raw PDA value, as rows stored before images were validated.
+    Raw,
+}
+
 #[tokio::test]
-async fn existing_results_stay_visible_and_approved_images_can_be_rechecked() {
+async fn unapproved_image_builds_are_untrusted_and_approved_images_can_be_rechecked() {
     for endpoint in ["/verify", "/verify-with-signer", "/verify_sync"] {
-        for image in [
-            None,
-            Some("example/builder:latest"),
-            Some("solanafoundation/solana-verifiable-build:4.1.0"),
-            Some("docker.io/solanafoundation/solana-verifiable-build@sha256:6468b89ae21d87b8eb002f894ac3f3442dbd8bcf5ea93414051e96e00d03b5ab"),
+        for (image, stored, trusted) in [
+            (None, Stored::Validated, true),
+            (Some("example/builder:latest"), Stored::Raw, false),
+            (Some(TAG_4_1_0), Stored::Validated, true),
+            (Some(DIGEST_4_1_0), Stored::Validated, true),
+            // Historical tag-based row: still trusted, though a new request
+            // pins to the digest and would not reuse it.
+            (Some(TAG_4_1_0), Stored::Raw, true),
         ] {
             let rpc = MockRpc::start().await;
-            let args = image.map(|image| vec!["--base-image", image]).unwrap_or_default();
+            let args = image
+                .map(|image| vec!["--base-image", image])
+                .unwrap_or_default();
             let params = build_pda(&rpc, &args).await;
-            let unapproved = image == Some("example/builder:latest");
             let (app, db, _pg) = boot_with_rpc(&rpc.uri()).await;
             let program = Address(params.address);
             let hash = compute_program_hash(b"deployed program");
@@ -186,10 +202,9 @@ async fn existing_results_stay_visible_and_approved_images_can_be_rechecked() {
             .await
             .unwrap();
             let raw_build = NewBuild::from(&params);
-            let saved_build = if unapproved {
-                raw_build
-            } else {
-                build::validate_build_params(&raw_build).unwrap()
+            let saved_build = match stored {
+                Stored::Raw => raw_build,
+                Stored::Validated => build::validate_build_params(&raw_build).unwrap(),
             };
             let build_id = db.insert_build(&saved_build).await.unwrap();
             db.mark_build_completed(build_id, &program, &hash)
@@ -198,33 +213,49 @@ async fn existing_results_stay_visible_and_approved_images_can_be_rechecked() {
 
             let (status, before) = get(app.clone(), &format!("/status/{program}")).await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(before["is_verified"], true);
-            let payload = serde_json::json!({
-                "program_id": program.to_string(),
-                "signer": params.signer.to_string(),
-            });
-            let (status, body) = post(app.clone(), endpoint, &payload.to_string()).await;
-            if unapproved {
-                assert_eq!(status, StatusCode::BAD_REQUEST);
-            } else {
-                assert_eq!(status, StatusCode::OK, "{body}");
-                assert_eq!(body["request_id"], build_id.to_string());
-                assert_eq!(body["status"], "completed");
+            assert_eq!(before["is_verified"], trusted, "{image:?}");
+
+            // A raw historical tag row doesn't match the pinned request, so
+            // posting would start a real build; only the trust views matter.
+            if stored == Stored::Validated || !trusted {
+                let payload = serde_json::json!({
+                    "program_id": program.to_string(),
+                    "signer": params.signer.to_string(),
+                });
+                let (status, body) = post(app.clone(), endpoint, &payload.to_string()).await;
+                if trusted {
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    assert_eq!(body["request_id"], build_id.to_string());
+                    assert_eq!(body["status"], "completed");
+                } else {
+                    assert_eq!(status, StatusCode::BAD_REQUEST);
+                }
             }
 
             let (_, after) = get(app.clone(), &format!("/status/{program}")).await;
             assert_eq!(before, after);
-            let (_, resolved) = get(app, &format!("/resolve-hash/{hash}")).await;
+            let (_, resolved) = get(app.clone(), &format!("/resolve-hash/{hash}")).await;
             assert_eq!(resolved["builds"].as_array().unwrap().len(), 1);
             assert_eq!(resolved["builds"][0]["matches_deployed"], true);
-            assert_eq!(resolved["builds"][0]["trusted"], true);
-            let stored = db.get_build(build_id).await.unwrap().unwrap();
+            assert_eq!(resolved["builds"][0]["trusted"], trusted, "{image:?}");
+
+            let (_, list) = get(app.clone(), "/verified-programs").await;
+            assert_eq!(list["meta"]["total"], u64::from(trusted), "{image:?}");
+            let (_, all) = get(app, "/verified-programs-status").await;
+            let listed = all["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["program_id"] == program.to_string());
+            assert_eq!(listed, trusted, "{image:?}");
+
+            let stored_row = db.get_build(build_id).await.unwrap().unwrap();
             assert_eq!(
-                stored.status,
+                stored_row.status,
                 verified_programs_api::db::JobStatus::Completed
             );
-            assert_eq!(stored.base_docker_image, saved_build.base_docker_image);
-            assert_eq!(stored.executable_hash.as_deref(), Some(hash.as_str()));
+            assert_eq!(stored_row.base_docker_image, saved_build.base_docker_image);
+            assert_eq!(stored_row.executable_hash.as_deref(), Some(hash.as_str()));
         }
     }
 }

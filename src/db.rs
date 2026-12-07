@@ -9,6 +9,7 @@ use crate::{
         build_repository_url, ExtendedStatusResponse, StatusResponse, VerificationResponse,
         VerificationResponseWithSigner, VerifiedProgramStatusResponse,
     },
+    build::approved_image_refs,
     errors::{ApiError, Result},
     onchain::{trusted_signers, OtterBuildParams, ProgramOnchainState},
     types::Address,
@@ -363,16 +364,19 @@ impl DbClient {
     ///
     /// `matches_deployed` is false for a closed program (the stale cached hash
     /// can't be "deployed" anywhere). `trusted` mirrors the verified-ness check:
-    /// signer is null, whitelisted, or the program's authority.
+    /// signer is null, whitelisted, or the program's authority, and the build
+    /// used the default image or an approved one.
     pub async fn resolve_executable_hash(&self, hash: &str) -> Result<Vec<ResolvedBuildRow>> {
         let trusted = trusted_signers();
         Ok(sqlx::query_as::<_, ResolvedBuildRow>(
             "SELECT b.id, b.program_id, b.signer, b.repository, b.commit_hash, b.completed_at,
                     COALESCE(ps.on_chain_hash = b.executable_hash AND NOT ps.is_closed, false)
                         AS matches_deployed,
-                    (b.signer IS NULL
-                     OR b.signer = ANY($2)
-                     OR b.signer IS NOT DISTINCT FROM ps.authority) AS trusted
+                    ((b.signer IS NULL
+                      OR b.signer = ANY($2)
+                      OR b.signer IS NOT DISTINCT FROM ps.authority)
+                     AND (b.base_docker_image IS NULL
+                          OR b.base_docker_image = ANY($3))) AS trusted
              FROM builds b
              LEFT JOIN program_state ps ON ps.program_id = b.program_id
              WHERE b.executable_hash = $1 AND b.status = 'completed'
@@ -380,6 +384,7 @@ impl DbClient {
         )
         .bind(hash)
         .bind(&trusted)
+        .bind(approved_image_refs())
         .fetch_all(&self.pool)
         .await?)
     }
@@ -446,6 +451,8 @@ impl DbClient {
     /// (matched live via `program_state.authority`), or NULL. Without
     /// this filter, an untrusted signer with a build that reproduces
     /// the on-chain hash could surface its own `repo_url` / `commit`.
+    /// Builds made with an unapproved custom image are excluded too: such an
+    /// image could emit the deployed binary regardless of the source.
     pub async fn check_is_verified(&self, program_id: Address) -> Result<String> {
         self.verify_cache
             .try_get_with(program_id, async move {
@@ -462,6 +469,8 @@ impl DbClient {
                            AND (signer IS NULL
                                 OR signer = ANY($2)
                                 OR signer IS NOT DISTINCT FROM ps.authority)
+                           AND (base_docker_image IS NULL
+                                OR base_docker_image = ANY($3))
                          ORDER BY (executable_hash IS NOT DISTINCT FROM ps.on_chain_hash) DESC,
                                   completed_at DESC
                          LIMIT 1
@@ -469,6 +478,7 @@ impl DbClient {
                 )
                 .bind(program_id)
                 .bind(&trusted)
+                .bind(approved_image_refs())
                 .fetch_one(&self.pool)
                 .await?;
 
@@ -622,6 +632,7 @@ impl DbClient {
                    AND b.executable_hash IS NOT NULL
                    AND b.executable_hash = ps.on_chain_hash
                    AND NOT COALESCE(ps.is_closed, FALSE)
+                   AND (b.base_docker_image IS NULL OR b.base_docker_image = ANY($5))
                    AND ($1 = '' OR b.program_id ILIKE $2 OR b.repository ILIKE $2)
              ) q
              ORDER BY program_id
@@ -631,6 +642,7 @@ impl DbClient {
         .bind(&pattern)
         .bind(PER_PAGE)
         .bind(offset)
+        .bind(approved_image_refs())
         .fetch_all(&self.pool)
         .await?;
 
@@ -654,9 +666,11 @@ impl DbClient {
                AND (b.signer IS NULL
                     OR b.signer = ANY($1)
                     OR b.signer IS NOT DISTINCT FROM ps.authority)
+               AND (b.base_docker_image IS NULL OR b.base_docker_image = ANY($2))
              ORDER BY b.program_id, b.completed_at DESC",
         )
         .bind(&trusted)
+        .bind(approved_image_refs())
         .fetch_all(&self.pool)
         .await?;
 

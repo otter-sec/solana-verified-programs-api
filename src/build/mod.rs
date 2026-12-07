@@ -3,6 +3,8 @@
 mod images;
 pub mod logs;
 
+pub(crate) use images::approved_refs as approved_image_refs;
+
 use crate::{
     api::responses::VerificationWebhookPayload,
     build::logs as build_logs,

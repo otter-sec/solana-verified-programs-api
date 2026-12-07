@@ -17,6 +17,25 @@ static ALLOWLIST: LazyLock<Allowlist> = LazyLock::new(|| {
     serde_json::from_str(include_str!("image_allowlist.json")).expect("valid build-image allowlist")
 });
 
+/// Every image reference treated as approved when deciding whether a stored
+/// build is trusted. Includes the tag, tag+digest and `docker.io/` forms that
+/// rows stored before tags were pinned to digests.
+pub(crate) fn approved_refs() -> &'static [String] {
+    static REFS: LazyLock<Vec<String>> = LazyLock::new(|| {
+        let allowlist = &*ALLOWLIST;
+        let mut refs = vec![allowlist.legacy_image.clone()];
+        for (version, digest) in &allowlist.images {
+            refs.push(format!("{REPOSITORY}@{digest}"));
+            refs.push(format!("{REPOSITORY}:{version}"));
+            refs.push(format!("{REPOSITORY}:{version}@{digest}"));
+        }
+        let prefixed: Vec<_> = refs.iter().map(|r| format!("docker.io/{r}")).collect();
+        refs.extend(prefixed);
+        refs
+    });
+    &REFS
+}
+
 pub(super) fn resolve(image: &str) -> Result<String> {
     let allowlist = &*ALLOWLIST;
     let image = image.strip_prefix("docker.io/").unwrap_or(image);
@@ -79,6 +98,31 @@ mod tests {
                 matches!(resolve(&image), Err(ApiError::BadRequest(_))),
                 "accepted {image}"
             );
+        }
+    }
+
+    #[test]
+    fn approved_refs_cover_every_accepted_image() {
+        let refs = approved_refs();
+        for (version, digest) in &ALLOWLIST.images {
+            for image in [
+                format!("{REPOSITORY}:{version}"),
+                format!("docker.io/{REPOSITORY}:{version}"),
+                format!("{REPOSITORY}@{digest}"),
+                format!("{REPOSITORY}:{version}@{digest}"),
+            ] {
+                assert!(resolve(&image).is_ok(), "{image}");
+                assert!(refs.contains(&image), "missing {image}");
+            }
+        }
+        assert!(refs.contains(&ALLOWLIST.legacy_image));
+        for image in [
+            format!("{REPOSITORY}:latest"),
+            format!("{REPOSITORY}@sha256:{}", "a".repeat(64)),
+            "example/builder:latest".into(),
+            String::new(),
+        ] {
+            assert!(!refs.contains(&image), "approved {image}");
         }
     }
 
