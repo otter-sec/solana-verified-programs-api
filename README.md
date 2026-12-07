@@ -105,6 +105,8 @@ curl https://verify.osec.io/resolve-hash/29e7713aa3c48e242e2847bc031fe2a03eb61aa
 
 ### Security
 
+Hosted verification rejects custom build images supplied through PDA arguments (`--base-image` or `-b`). Remove these overrides to use the verifier's default digest-pinned toolchain images. Existing verification records remain visible, but verification requests and automatic re-verification require removing any custom image override first, including overrides naming official images.
+
 To mitigate against false verification results (`matches_deployed` being incorrect), program upgrades are listened for via a Helius webhook to keep `on_chain_hash` in sync. All programs are also fetched every ~5 minutes in case a webhook is missed or a program is closed.
 
 ## Otter Verify PDA Worker

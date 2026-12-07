@@ -356,6 +356,33 @@ mod tests {
     }
 
     #[test]
+    fn rejects_custom_images_including_digest_references() {
+        for image in [
+            "example/builder:latest",
+            "solanafoundation/solana-verifiable-build:4.1.0",
+            "example/builder@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "",
+        ] {
+            let params = NewBuild {
+                base_docker_image: Some(image.into()),
+                ..sample_build()
+            };
+            assert!(matches!(
+                validate_build_params(&params),
+                Err(ApiError::BadRequest(_))
+            ), "accepted custom image: {image}");
+        }
+    }
+
+    #[test]
+    fn default_build_leaves_image_selection_to_verifier() {
+        let params = validate_build_params(&sample_build()).unwrap();
+        let command = build_command(&params, "http://localhost:8899");
+        assert!(params.base_docker_image.is_none());
+        assert!(!command.as_std().get_args().any(|arg| arg == "--base-image"));
+    }
+
+    #[test]
     fn discards_empty_paths() {
         let sanitized = validate_build_params(&NewBuild {
             mount_path: Some(".".into()),
