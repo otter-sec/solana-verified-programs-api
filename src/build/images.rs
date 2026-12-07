@@ -26,9 +26,20 @@ fn is_trusted_for_new_builds(image: &str) -> bool {
         || image.starts_with("quay.io/ottersec/anchor@")
 }
 
+/// Suffix after `REPOSITORY` when this is a verifiable-build ref (`""`, `:tag`,
+/// `@digest`, or `:tag@digest`). Rejects lookalikes like `{REPOSITORY}-fake`.
+fn verifiable_build_suffix(image: &str) -> Option<&str> {
+    if image == REPOSITORY {
+        return Some("");
+    }
+    let rest = image.strip_prefix(REPOSITORY)?;
+    (rest.starts_with(':') || rest.starts_with('@')).then_some(rest)
+}
+
 /// Resolves a PDA `--base-image` for a **new** hosted build.
 ///
-/// - Pinned `solana-verifiable-build` versions become `@sha256:…` digests.
+/// - `solana-verifiable-build` refs must match the pinned `IMAGE_MAP` (tag and/or
+///   digest); unknowns and mismatches are rejected — no org-trust fallthrough.
 /// - Other `solanafoundation/*` and `quay.io/ottersec/anchor` images are accepted as given.
 /// - Historical status is not filtered by image; this gate is admit-only.
 pub(super) fn resolve(image: &str) -> Result<String> {
@@ -37,7 +48,7 @@ pub(super) fn resolve(image: &str) -> Result<String> {
     if image == allowlist.legacy_image {
         return Ok(image.into());
     }
-    if let Some(suffix) = image.strip_prefix(REPOSITORY) {
+    if let Some(suffix) = verifiable_build_suffix(image) {
         let digest = match suffix.split_once('@') {
             Some(("", digest)) => allowlist.images.values().find(|d| d.as_str() == digest),
             Some((tag, digest)) => tag
@@ -48,9 +59,12 @@ pub(super) fn resolve(image: &str) -> Result<String> {
                 .strip_prefix(':')
                 .and_then(|version| allowlist.images.get(version)),
         };
-        if let Some(digest) = digest {
-            return Ok(format!("{REPOSITORY}@{digest}"));
-        }
+        return match digest {
+            Some(digest) => Ok(format!("{REPOSITORY}@{digest}")),
+            None => Err(ApiError::BadRequest(
+                "Build image is not approved; use a supported solana-verifiable-build version or approved digest, a solanafoundation image, quay.io/ottersec/anchor, or remove --base-image / -b to use the default toolchain image.".into(),
+            )),
+        };
     }
     if is_trusted_for_new_builds(image) {
         return Ok(image.into());
@@ -86,8 +100,7 @@ mod tests {
             "docker.io/solanafoundation/anchor:v0.32.1".into(),
             "quay.io/ottersec/anchor:v1.2.2".into(),
             format!("{OTTERSEC_ANCHOR}@{DIGEST}"),
-            format!("{REPOSITORY}:latest"),
-            format!("{REPOSITORY}@sha256:{}", "a".repeat(64)),
+            format!("{REPOSITORY}-extra:4.1.0"),
         ] {
             let resolved = resolve(&image).unwrap();
             assert!(!resolved.starts_with("docker.io/"), "{image}");
@@ -95,10 +108,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_untrusted_images_for_new_builds() {
+    fn rejects_unmapped_verifiable_build_and_untrusted_images() {
         for image in [
             String::new(),
             "4.1.0".into(),
+            REPOSITORY.into(),
+            format!("{REPOSITORY}:latest"),
+            format!("{REPOSITORY}:999.0.0"),
+            format!("{REPOSITORY}:4.1.1@{DIGEST}"),
+            format!("{REPOSITORY}@sha256:{}", "a".repeat(64)),
             "ellipsislabs/solana:1.16.10".into(),
             "quay.io/ottersec/other:v1.2.2".into(),
             "quay.io/ottersec/anchor-extra:v1.2.2".into(),

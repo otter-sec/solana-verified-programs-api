@@ -365,6 +365,7 @@ mod tests {
             "example/builder:latest",
             "example/builder@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "ellipsislabs/solana:1.16.10",
+            "solanafoundation/solana-verifiable-build:latest",
             "quay.io/ottersec/other:v1.2.2",
             "ghcr.io/fragmetric-labs/solana-anchor:v0.32.1",
             "",
