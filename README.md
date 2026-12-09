@@ -105,6 +105,10 @@ curl https://verify.osec.io/resolve-hash/29e7713aa3c48e242e2847bc031fe2a03eb61aa
 
 ### Security
 
+New hosted verifies accept PDA `--base-image` / `-b` from `solanafoundation/*` or `quay.io/ottersec/anchor`. `solana-verifiable-build` refs must match the pinned verifier `IMAGE_MAP` (known tag and/or approved digest) and are stored as `@sha256:…`; unknown tags, unknown digests, and tag/digest mismatches are rejected. Other trusted org images are accepted as given. The optional `docker.io/` prefix is supported for Hub images. Other registries/images are rejected before insert; omitting the image keeps the verifier's default. Existing verification status is left unchanged — historical rows are not untrusted by image.
+
+The digest allowlist is generated from the `IMAGE_MAP` in the release pinned by `install-verify.sh`. Run `python3 scripts/update_build_images.py` when updating that release, and review the resulting digest changes. CI runs `python3 scripts/update_build_images.py --check`. The sweep skips PDAs that still request a disallowed image.
+
 To mitigate against false verification results (`matches_deployed` being incorrect), program upgrades are listened for via a Helius webhook to keep `on_chain_hash` in sync. All programs are also fetched every ~5 minutes in case a webhook is missed or a program is closed.
 
 ## Otter Verify PDA Worker

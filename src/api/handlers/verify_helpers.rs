@@ -51,7 +51,7 @@ pub async fn setup_verification(
                 error!("Failed to update program state: {:?}", e);
             }
 
-            match crate::build::sanitize_build_paths(&NewBuild::from(&params)) {
+            match crate::build::validate_build_params(&NewBuild::from(&params)) {
                 Ok(build) => Ok(build),
                 Err(e) => Err((
                     StatusCode::BAD_REQUEST,

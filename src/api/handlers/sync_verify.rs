@@ -34,7 +34,7 @@ async fn process_verification_sync(
     state: AppState,
     params: NewBuild,
 ) -> (StatusCode, Json<ApiResponse>) {
-    let params = match build::sanitize_build_paths(&params) {
+    let params = match build::validate_build_params(&params) {
         Ok(p) => p,
         Err(e) => {
             return (

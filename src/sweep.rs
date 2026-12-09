@@ -8,7 +8,7 @@ use crate::{
     api::responses::{BackgroundJobHealth, BackgroundJobStatus},
     build,
     db::NewBuild,
-    errors::Result,
+    errors::{ApiError, Result},
     onchain::{get_otter_verify_params, snapshot_programs},
     state::AppState,
     types::Address,
@@ -146,7 +146,19 @@ async fn reverify_one(
             }
         };
 
-    let new_build = NewBuild::from(&otter_params);
+    let new_build = match build::validate_build_params(&NewBuild::from(&otter_params)) {
+        Ok(b) => b,
+        // The PDA asks for something hosted verify won't build (e.g. an
+        // unapproved image) -- expected, not a sweep failure.
+        Err(ApiError::BadRequest(reason)) => {
+            info!(
+                "sweep: PDA for {} not buildable, skipping: {}",
+                program_id, reason
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
 
     // Skip if these params were already built (any status, incl. failed):
     // covers the unchanged-PDA case and avoids retrying failures.

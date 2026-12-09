@@ -63,6 +63,9 @@ jobs:
       - name: Check unused dependencies
         run: cargo machete
 
+      - name: Check build-image allowlist matches pinned solana-verify
+        run: python3 scripts/update_build_images.py --check
+
       - name: Run tests
         env:
           RPC_URL: ${{ secrets.RPC_URL }}

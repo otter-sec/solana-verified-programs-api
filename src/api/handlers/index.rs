@@ -720,11 +720,6 @@ pub fn index() -> Json<Value> {
                             "required": false,
                             "description": "Use cargo build-bpf instead of cargo build-sbf (required for Anchor programs)"
                         },
-                        "base_image": {
-                            "type": "string",
-                            "required": false,
-                            "description": "Custom Docker base image for building"
-                        },
                         "mount_path": {
                             "type": "string",
                             "required": false,

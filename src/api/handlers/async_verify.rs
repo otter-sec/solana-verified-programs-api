@@ -77,7 +77,7 @@ pub async fn process_verification(
     payload: NewBuild,
     webhook_url: Option<String>,
 ) -> (StatusCode, Json<ApiResponse>) {
-    let payload = match build::sanitize_build_paths(&payload) {
+    let payload = match build::validate_build_params(&payload) {
         Ok(p) => p,
         Err(e) => {
             return (

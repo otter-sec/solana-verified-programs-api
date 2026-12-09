@@ -1,5 +1,6 @@
 //! Spawning and lifecycle of `solana-verify` builds.
 
+mod images;
 pub mod logs;
 
 use crate::{
@@ -43,7 +44,7 @@ pub async fn run_build(
     db: &DbClient,
     rpc_url: &str,
 ) -> Result<VerifyOutcome> {
-    let params = sanitize_build_paths(params)?;
+    let params = validate_build_params(params)?;
     let log_id = Uuid::new_v4().to_string();
     info!(
         program = %params.program_id,
@@ -114,8 +115,8 @@ fn build_command(p: &NewBuild, rpc_url: &str) -> Command {
     if let Some(lib) = &p.lib_name {
         cmd.arg("--library-name").arg(lib);
     }
-    if let Some(img) = &p.base_docker_image {
-        cmd.arg("--base-image").arg(img);
+    if let Some(image) = &p.base_docker_image {
+        cmd.arg("--base-image").arg(image);
     }
     if let Some(sbf_args) = &p.cargo_build_sbf_args {
         cmd.arg(format!("--cargo-build-sbf-args={sbf_args}"));
@@ -289,9 +290,14 @@ pub fn sanitize_relative_path(path: &str) -> Result<String> {
     Ok(normal.to_string_lossy().into_owned())
 }
 
-/// Sanitizes paths, maps legacy `mount_path` into `workspace_path`, and drops mount.
-pub fn sanitize_build_paths(params: &NewBuild) -> Result<NewBuild> {
+/// Pins approved images and normalizes repository-relative build paths.
+pub fn validate_build_params(params: &NewBuild) -> Result<NewBuild> {
     let mut params = params.clone();
+    params.base_docker_image = params
+        .base_docker_image
+        .as_deref()
+        .map(images::resolve)
+        .transpose()?;
     if let Some(mp) = params.mount_path.take() {
         let sanitized = sanitize_relative_path(&mp)?;
         params.mount_path = (!sanitized.is_empty()).then_some(sanitized);
@@ -354,8 +360,72 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unapproved_images_including_digest_references() {
+        for image in [
+            "example/builder:latest",
+            "example/builder@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ellipsislabs/solana:1.16.10",
+            "solanafoundation/solana-verifiable-build:latest",
+            "quay.io/ottersec/other:v1.2.2",
+            "ghcr.io/fragmetric-labs/solana-anchor:v0.32.1",
+            "",
+        ] {
+            let params = NewBuild {
+                base_docker_image: Some(image.into()),
+                ..sample_build()
+            };
+            assert!(matches!(
+                validate_build_params(&params),
+                Err(ApiError::BadRequest(_))
+            ), "accepted custom image: {image}");
+        }
+    }
+
+    #[test]
+    fn approved_tag_is_pinned_before_it_reaches_the_cli() {
+        let params = validate_build_params(&NewBuild {
+            base_docker_image: Some("solanafoundation/solana-verifiable-build:4.1.0".into()),
+            ..sample_build()
+        })
+        .unwrap();
+        let image = params.base_docker_image.as_deref().unwrap();
+        assert!(image.starts_with("solanafoundation/solana-verifiable-build@sha256:"));
+        let command = build_command(&params, "http://localhost:8899");
+        let args: Vec<_> = command.as_std().get_args().collect();
+        let index = args.iter().position(|arg| *arg == "--base-image").unwrap();
+        assert_eq!(args[index + 1], image);
+        assert_eq!(
+            validate_build_params(&params).unwrap().base_docker_image,
+            params.base_docker_image
+        );
+    }
+
+    #[test]
+    fn trusted_org_images_are_accepted_as_given() {
+        for image in [
+            "solanafoundation/anchor:v0.31.1",
+            "quay.io/ottersec/anchor:v1.2.2",
+        ] {
+            let params = validate_build_params(&NewBuild {
+                base_docker_image: Some(image.into()),
+                ..sample_build()
+            })
+            .unwrap();
+            assert_eq!(params.base_docker_image.as_deref(), Some(image));
+        }
+    }
+
+    #[test]
+    fn default_build_leaves_image_selection_to_verifier() {
+        let params = validate_build_params(&sample_build()).unwrap();
+        let command = build_command(&params, "http://localhost:8899");
+        assert!(params.base_docker_image.is_none());
+        assert!(!command.as_std().get_args().any(|arg| arg == "--base-image"));
+    }
+
+    #[test]
     fn discards_empty_paths() {
-        let sanitized = sanitize_build_paths(&NewBuild {
+        let sanitized = validate_build_params(&NewBuild {
             mount_path: Some(".".into()),
             workspace_path: Some("".into()),
             ..sample_build()
@@ -367,7 +437,7 @@ mod tests {
 
     #[test]
     fn remaps_mount_path_to_workspace_when_unset() {
-        let sanitized = sanitize_build_paths(&NewBuild {
+        let sanitized = validate_build_params(&NewBuild {
             mount_path: Some("./programs/foo".into()),
             ..sample_build()
         })
@@ -378,7 +448,7 @@ mod tests {
 
     #[test]
     fn keeps_workspace_and_drops_mount_when_both_set() {
-        let sanitized = sanitize_build_paths(&NewBuild {
+        let sanitized = validate_build_params(&NewBuild {
             mount_path: Some("programs/foo".into()),
             workspace_path: Some("packages/bar".into()),
             ..sample_build()

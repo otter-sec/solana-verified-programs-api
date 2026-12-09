@@ -601,7 +601,8 @@ impl DbClient {
     /// One page of currently-verified program IDs plus the total count.
     /// `search` (empty disables filtering) is matched against both
     /// `program_id` and `repository`. `COUNT(*) OVER ()` gives the total
-    /// in the same round-trip as the page.
+    /// in the same round-trip as the page. Signer filter matches
+    /// [`Self::check_is_verified`] / [`Self::get_verification_status_all`].
     pub async fn get_verified_program_ids_page(
         &self,
         page: i64,
@@ -611,6 +612,7 @@ impl DbClient {
         let offset = (page - 1) * PER_PAGE;
         let search = search.unwrap_or("").trim();
         let pattern = format!("%{search}%");
+        let trusted = trusted_signers();
 
         let rows: Vec<(String, i64)> = sqlx::query_as(
             "SELECT program_id, COUNT(*) OVER ()
@@ -622,6 +624,9 @@ impl DbClient {
                    AND b.executable_hash IS NOT NULL
                    AND b.executable_hash = ps.on_chain_hash
                    AND NOT COALESCE(ps.is_closed, FALSE)
+                   AND (b.signer IS NULL
+                        OR b.signer = ANY($5)
+                        OR b.signer IS NOT DISTINCT FROM ps.authority)
                    AND ($1 = '' OR b.program_id ILIKE $2 OR b.repository ILIKE $2)
              ) q
              ORDER BY program_id
@@ -631,6 +636,7 @@ impl DbClient {
         .bind(&pattern)
         .bind(PER_PAGE)
         .bind(offset)
+        .bind(&trusted)
         .fetch_all(&self.pool)
         .await?;
 

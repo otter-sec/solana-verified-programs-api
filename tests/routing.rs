@@ -165,6 +165,87 @@ async fn verified_programs_status_filters_untrusted_signer() {
     );
 }
 
+/// `/verified-programs` must use the same signer trust rule as `/status`.
+/// A hash-matching build from only an untrusted signer must not list the
+/// program; adding a trusted signer build makes it appear.
+#[tokio::test]
+async fn verified_programs_list_filters_untrusted_signer() {
+    use std::str::FromStr;
+    use verified_programs_api::db::NewBuild;
+    use verified_programs_api::onchain::ProgramOnchainState;
+    use verified_programs_api::types::Address;
+
+    const TEST_HASH: &str = "000000000000000000000000000000000000000000000000000000000000abcd";
+
+    let (app, db, _pg) = boot_with_rpc(RPC_URL).await;
+    let program_id = Address(solana_pubkey::Pubkey::new_unique());
+    let untrusted = Address(solana_pubkey::Pubkey::new_unique());
+    let trusted = Address::from_str(TRUSTED_SIGNER).unwrap();
+
+    db.upsert_program_state(
+        &program_id,
+        &ProgramOnchainState {
+            authority: None,
+            is_frozen: false,
+            is_closed: false,
+            executable_hash: Some(TEST_HASH.to_string()),
+        },
+    )
+    .await
+    .expect("upsert state");
+
+    let make_build = |signer: Address, repo: &str| NewBuild {
+        repository: repo.to_string(),
+        commit_hash: None,
+        program_id,
+        lib_name: None,
+        base_docker_image: None,
+        mount_path: None,
+        workspace_path: None,
+        cargo_args: None,
+        cargo_build_sbf_args: None,
+        bpf_flag: false,
+        arch: None,
+        signer: Some(signer),
+    };
+
+    let untrusted_id = db
+        .insert_build(&make_build(untrusted, "https://github.com/untrusted/only"))
+        .await
+        .expect("insert untrusted");
+    db.mark_build_completed(untrusted_id, &program_id, TEST_HASH)
+        .await
+        .expect("complete untrusted");
+
+    let (status, body) = get(app.clone(), "/verified-programs").await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = body["verified_programs"]
+        .as_array()
+        .expect("verified_programs array");
+    assert!(
+        listed.iter().all(|id| id != &program_id.to_string()),
+        "untrusted-only program leaked into /verified-programs"
+    );
+
+    let trusted_id = db
+        .insert_build(&make_build(trusted, "https://github.com/trusted/repo"))
+        .await
+        .expect("insert trusted");
+    db.mark_build_completed(trusted_id, &program_id, TEST_HASH)
+        .await
+        .expect("complete trusted");
+
+    let (status, body) = get(app, "/verified-programs").await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = body["verified_programs"]
+        .as_array()
+        .expect("verified_programs array");
+    assert!(
+        listed.iter().any(|id| id == &program_id.to_string()),
+        "trusted signer build should list the program"
+    );
+}
+
 struct TrustSetup {
     program_id: String,
     trusted_repo: String,
