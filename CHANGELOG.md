@@ -5,7 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.0.7] - [Unreleased]
+## [2.0.8] - [Unreleased]
+
+### Security
+
+- **Restrict PDA build images on new verifies** ([#154](https://github.com/otter-sec/solana-verified-programs-api/pull/154)): accept `--base-image`/`-b` only from `solanafoundation/*` or `quay.io/ottersec/anchor`; pin known `solana-verifiable-build` tags to approved digests and reject unknown tags, digests, and mismatches. Other images are rejected before insert. Existing verification status is unchanged (not filtered by image).
+
+### Changed
+
+- **`solana-verify` version:** updated to `v0.6.1` in `install-verify.sh` ([#151](https://github.com/otter-sec/solana-verified-programs-api/pull/151)).
+
+### Fixed
+
+- **`GET /verified-programs` trusted-signer filter** ([#154](https://github.com/otter-sec/solana-verified-programs-api/pull/154)): list only programs with a completed hash-matching build from a null, whitelisted, or current-authority signer, matching `/status`.
+
+## [2.0.7] - 2026-09-10
 
 ### Fixed
 
