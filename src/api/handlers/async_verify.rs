@@ -1,4 +1,4 @@
-use super::verify_helpers::{create_and_insert_build, setup_verification};
+use super::verify_helpers::{admit_build, create_db_error, setup_verification};
 use crate::{
     api::responses::{ApiResponse, ErrorResponse, JobStatus, Status, VerifyResponse},
     build,
@@ -11,7 +11,6 @@ use axum::{extract::State, http::StatusCode, Json};
 use serde::Deserialize;
 use solana_client::nonblocking::rpc_client::RpcClient;
 use tracing::{error, info};
-use uuid::Uuid;
 
 /// Request body for `POST /verify`. Build params come from the on-chain
 /// Otter Verify PDA; only `program_id` (and optionally `webhook_url`) is
@@ -113,12 +112,17 @@ pub async fn process_verification(
         );
     }
 
-    let verification_uuid = match create_and_insert_build(&state.db, &payload).await {
-        Ok(uuid) => uuid,
-        Err(error_response) => return error_response,
+    let permit = match admit_build(&state) {
+        Ok(permit) => permit,
+        Err(response) => return response,
     };
-
-    spawn_verification_task(state, payload, verification_uuid, webhook_url).await;
+    let verification_uuid = match build::start_admitted(state, payload, webhook_url, permit).await {
+        Ok(id) => id,
+        Err(error) => {
+            error!("start verification: {error}");
+            return create_db_error();
+        }
+    };
 
     (
         StatusCode::OK,
@@ -131,20 +135,6 @@ pub async fn process_verification(
             .into(),
         ),
     )
-}
-
-/// Spawns an asynchronous verification task
-async fn spawn_verification_task(
-    state: AppState,
-    payload: NewBuild,
-    uuid: Uuid,
-    webhook_url: Option<String>,
-) {
-    info!("Verification task spawned with UUID: {}", uuid);
-    tokio::spawn(async move {
-        info!("Spawning verification task with uuid: {}", uuid);
-        build::execute(uuid, payload, state, webhook_url).await;
-    });
 }
 
 /// Checks if the program's buffer account is missing, and if so,

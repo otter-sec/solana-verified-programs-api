@@ -1,6 +1,8 @@
 //! Spawning and lifecycle of `solana-verify` builds.
 
+mod admission;
 mod images;
+pub(crate) use admission::{spawn_admitted, start_admitted, try_admit};
 pub mod logs;
 mod output;
 
