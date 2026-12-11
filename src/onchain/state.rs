@@ -247,6 +247,7 @@ async fn recover_burned_authority(rpc: &RpcClient, program_id: &Pubkey) -> Resul
     let mut candidates: Vec<String> = Vec::new();
     let mut before: Option<Signature> = None;
     let mut reached_header_slot = false;
+    let mut exhausted_pages = true;
     for _ in 0..BURN_SIG_MAX_PAGES {
         let cfg = GetConfirmedSignaturesForAddress2Config {
             limit: Some(BURN_SIG_PAGE_SIZE),
@@ -268,9 +269,11 @@ async fn recover_burned_authority(rpc: &RpcClient, program_id: &Pubkey) -> Resul
             }
         }
         if reached_header_slot || page.len() < BURN_SIG_PAGE_SIZE {
+            exhausted_pages = false;
             break;
         }
         let Some(last) = page.last() else {
+            exhausted_pages = false;
             break;
         };
         before = Some(
@@ -278,7 +281,7 @@ async fn recover_burned_authority(rpc: &RpcClient, program_id: &Pubkey) -> Resul
                 .map_err(|e| ApiError::Custom(format!("parse signature: {e}")))?,
         );
     }
-    if !reached_header_slot {
+    if exhausted_pages {
         warn!(
             "burn scan stopped before ProgramData slot for {}",
             program_id
@@ -297,7 +300,7 @@ async fn recover_burned_authority(rpc: &RpcClient, program_id: &Pubkey) -> Resul
                 RpcTransactionConfig {
                     encoding: Some(UiTransactionEncoding::Json),
                     commitment: None,
-                    max_supported_transaction_version: Some(0),
+                    max_supported_transaction_version: Some(1),
                 },
             )
             .await
