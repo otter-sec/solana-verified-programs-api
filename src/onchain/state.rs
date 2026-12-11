@@ -37,7 +37,7 @@ const GMA_CHUNK: usize = 100;
 
 // getSignaturesForAddress returns at most 1000 entries per page.
 const BURN_SIG_PAGE_SIZE: usize = 1000;
-const BURN_SIG_MAX_PAGES: usize = 5;
+const BURN_SIG_MAX_PAGES: usize = 20;
 const BURN_TX_FETCH_CAP: usize = 100;
 const SET_AUTHORITY_TAG: [u8; 4] = 4u32.to_le_bytes();
 
@@ -241,8 +241,12 @@ async fn recover_burned_authority(rpc: &RpcClient, program_id: &Pubkey) -> Resul
         _ => return Ok(None),
     };
 
+    // Signatures are newest-first. Collect successful ones back to the header slot,
+    // then fetch oldest-first: a burn is never older than the header slot, and spam
+    // sent after the burn is newer, so it cannot push the burn past the fetch cap.
+    let mut candidates: Vec<String> = Vec::new();
     let mut before: Option<Signature> = None;
-    let mut fetched = 0usize;
+    let mut reached_header_slot = false;
     for _ in 0..BURN_SIG_MAX_PAGES {
         let cfg = GetConfirmedSignaturesForAddress2Config {
             limit: Some(BURN_SIG_PAGE_SIZE),
@@ -256,40 +260,14 @@ async fn recover_burned_authority(rpc: &RpcClient, program_id: &Pubkey) -> Resul
             .map_err(|e| ApiError::Custom(e.to_string()))?;
         for entry in &page {
             if entry.slot < header_slot {
-                return Ok(None);
+                reached_header_slot = true;
+                break;
             }
-            if entry.err.is_some() {
-                continue;
-            }
-            if fetched == BURN_TX_FETCH_CAP {
-                warn!("burn scan cap reached for {}", program_id);
-                return Ok(None);
-            }
-            fetched += 1;
-            let sig = Signature::from_str(&entry.signature)
-                .map_err(|e| ApiError::Custom(format!("parse signature: {e}")))?;
-            let tx = match rpc
-                .get_transaction_with_config(
-                    &sig,
-                    RpcTransactionConfig {
-                        encoding: Some(UiTransactionEncoding::Json),
-                        commitment: None,
-                        max_supported_transaction_version: Some(0),
-                    },
-                )
-                .await
-            {
-                Ok(tx) => tx,
-                Err(e) => {
-                    warn!("skipping unreadable tx {} for {}: {}", sig, program_id, e);
-                    continue;
-                }
-            };
-            if let Some(auth) = extract_burned_authority(&tx.transaction, &program_data_pda) {
-                return Ok(Some(auth));
+            if entry.err.is_none() {
+                candidates.push(entry.signature.clone());
             }
         }
-        if page.len() < BURN_SIG_PAGE_SIZE {
+        if reached_header_slot || page.len() < BURN_SIG_PAGE_SIZE {
             break;
         }
         let Some(last) = page.last() else {
@@ -299,6 +277,40 @@ async fn recover_burned_authority(rpc: &RpcClient, program_id: &Pubkey) -> Resul
             Signature::from_str(&last.signature)
                 .map_err(|e| ApiError::Custom(format!("parse signature: {e}")))?,
         );
+    }
+    if !reached_header_slot {
+        warn!(
+            "burn scan stopped before ProgramData slot for {}",
+            program_id
+        );
+    }
+    if candidates.len() > BURN_TX_FETCH_CAP {
+        warn!("burn scan fetch cap reached for {}", program_id);
+    }
+
+    for signature in candidates.iter().rev().take(BURN_TX_FETCH_CAP) {
+        let sig = Signature::from_str(signature)
+            .map_err(|e| ApiError::Custom(format!("parse signature: {e}")))?;
+        let tx = match rpc
+            .get_transaction_with_config(
+                &sig,
+                RpcTransactionConfig {
+                    encoding: Some(UiTransactionEncoding::Json),
+                    commitment: None,
+                    max_supported_transaction_version: Some(0),
+                },
+            )
+            .await
+        {
+            Ok(tx) => tx,
+            Err(e) => {
+                warn!("skipping unreadable tx {} for {}: {}", sig, program_id, e);
+                continue;
+            }
+        };
+        if let Some(auth) = extract_burned_authority(&tx.transaction, &program_data_pda) {
+            return Ok(Some(auth));
+        }
     }
     Ok(None)
 }
@@ -944,7 +956,7 @@ mod tests {
                         "confirmationStatus": "finalized",
                     },
                     {
-                        "signature": unavailable_sig,
+                        "signature": unrelated_sig,
                         "slot": 103,
                         "err": null,
                         "memo": null,
@@ -952,7 +964,7 @@ mod tests {
                         "confirmationStatus": "finalized",
                     },
                     {
-                        "signature": unrelated_sig,
+                        "signature": burn_sig,
                         "slot": 102,
                         "err": null,
                         "memo": null,
@@ -960,7 +972,7 @@ mod tests {
                         "confirmationStatus": "finalized",
                     },
                     {
-                        "signature": burn_sig,
+                        "signature": unavailable_sig,
                         "slot": 101,
                         "err": null,
                         "memo": null,
@@ -998,7 +1010,7 @@ mod tests {
                 "id": 1,
                 "result": unrelated_tx,
             })))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
 
@@ -1172,6 +1184,169 @@ mod tests {
             .await
             .expect("state");
         assert_eq!(state.authority.as_deref(), Some(AUTHORITY));
+    }
+
+    fn sig_at(i: u32) -> String {
+        let mut raw = [0u8; 64];
+        raw[..4].copy_from_slice(&i.to_le_bytes());
+        raw[4] = 1;
+        Signature::from(raw).to_string()
+    }
+
+    fn ok_entry(sig: &str, slot: u64) -> Value {
+        json!({
+            "signature": sig,
+            "slot": slot,
+            "err": null,
+            "memo": null,
+            "blockTime": null,
+            "confirmationStatus": "finalized",
+        })
+    }
+
+    fn burn_tx_json(pid: &Pubkey) -> Value {
+        let pda = program_data_pda_str(pid);
+        let owner = bpf_loader_upgradeable::ID.to_string();
+        raw_tx(
+            &[FEE_PAYER, pda.as_str(), AUTHORITY, owner.as_str()],
+            json!([{"programIdIndex": 3, "accounts": [1, 2], "data": SET_AUTHORITY_IX_DATA}]),
+            None,
+            None,
+        )
+    }
+
+    /// Serves one signature page (newest-first) and `(signature, tx, expected_fetches)` triples.
+    async fn burn_scan_server(
+        pid: Pubkey,
+        entries: Vec<Value>,
+        txs: Vec<(String, Value, u64)>,
+    ) -> MockServer {
+        use base64::Engine as _;
+        use wiremock::{
+            matchers::{body_partial_json, body_string_contains, method},
+            Mock, ResponseTemplate,
+        };
+
+        let server = MockServer::start().await;
+        let pda = Pubkey::find_program_address(&[pid.as_ref()], &bpf_loader_upgradeable::id()).0;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let owner = bpf_loader_upgradeable::ID.to_string();
+
+        let mut program_bytes = 2u32.to_le_bytes().to_vec();
+        program_bytes.extend_from_slice(pda.as_ref());
+        let mut program_data_bytes = vec![0u8; PROGRAM_DATA_HEADER_SIZE];
+        program_data_bytes[0..4].copy_from_slice(&3u32.to_le_bytes());
+        program_data_bytes[4..12].copy_from_slice(&100u64.to_le_bytes());
+        program_data_bytes.extend_from_slice(b"hello");
+
+        let account = |data: &[u8], executable: bool| {
+            json!({
+                "data": [b64.encode(data), "base64"],
+                "executable": executable,
+                "lamports": 1,
+                "owner": owner,
+                "rentEpoch": 0,
+            })
+        };
+        for (key, data, executable) in [
+            (&pid, program_bytes.as_slice(), true),
+            (&pda, program_data_bytes.as_slice(), false),
+        ] {
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({
+                    "method": "getMultipleAccounts",
+                    "params": [[key.to_string()]],
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"context": {"slot": 100}, "value": [account(data, executable)]},
+                })))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "getAccountInfo"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "context": {"slot": 100},
+                    "value": account(&program_data_bytes, false),
+                },
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                json!({"method": "getSignaturesForAddress"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": entries,
+            })))
+            .mount(&server)
+            .await;
+        for (sig, tx, expected) in txs {
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getTransaction"})))
+                .and(body_string_contains(sig))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": tx,
+                })))
+                .expect(expected)
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    #[tokio::test]
+    async fn frozen_program_finds_old_burn_behind_newer_spam() {
+        let pid = Pubkey::new_unique();
+        let burn_sig = sig_at(9_999);
+        let mut entries: Vec<Value> = (1..=150u32)
+            .rev()
+            .map(|i| ok_entry(&sig_at(i), 100 + u64::from(i)))
+            .collect();
+        entries.push(ok_entry(&burn_sig, 100));
+        let server = burn_scan_server(pid, entries, vec![(burn_sig, burn_tx_json(&pid), 1)]).await;
+        let state = get_program_state(&RpcClient::new(server.uri()), &pid)
+            .await
+            .expect("state");
+        assert_eq!(state.authority.as_deref(), Some(AUTHORITY));
+    }
+
+    #[tokio::test]
+    async fn frozen_program_does_not_fetch_entries_older_than_header_slot() {
+        let pid = Pubkey::new_unique();
+        let burn_sig = sig_at(1);
+        let entries = vec![ok_entry(&burn_sig, 99)];
+        let server = burn_scan_server(pid, entries, vec![(burn_sig, burn_tx_json(&pid), 0)]).await;
+        let state = get_program_state(&RpcClient::new(server.uri()), &pid)
+            .await
+            .expect("state");
+        assert!(state.authority.is_none());
+    }
+
+    #[tokio::test]
+    async fn frozen_program_fetch_cap_limits_transactions_per_scan() {
+        let pid = Pubkey::new_unique();
+        let burn_sig = sig_at(9_999);
+        let mut entries = vec![ok_entry(&burn_sig, 300)];
+        entries.extend(
+            (1..=100u32)
+                .rev()
+                .map(|i| ok_entry(&sig_at(i), 100 + u64::from(i))),
+        );
+        let server = burn_scan_server(pid, entries, vec![(burn_sig, burn_tx_json(&pid), 0)]).await;
+        let state = get_program_state(&RpcClient::new(server.uri()), &pid)
+            .await
+            .expect("state");
+        assert!(state.authority.is_none());
     }
 
     #[tokio::test]
