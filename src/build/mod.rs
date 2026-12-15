@@ -421,7 +421,6 @@ async fn post_webhook(url: &str, payload: &VerificationWebhookPayload) {
     }
 }
 
-/// Pulls a hash off a `Prefix: <hash>` line in `solana-verify`'s stdout.
 /// Rejects absolute paths, any `..` components and components that start with
 /// `-` or use characters other than ASCII letters, digits, `.`, `_` and `-`
 pub fn sanitize_relative_path(path: &str) -> Result<String> {
