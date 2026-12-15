@@ -315,7 +315,6 @@ async fn post_webhook(url: &str, payload: &VerificationWebhookPayload) {
     }
 }
 
-/// Pulls a hash off a `Prefix: <hash>` line in `solana-verify`'s stdout.
 /// Rejects absolute paths and any `..` components. Only `CurDir` / `Normal` allowed.
 pub fn sanitize_relative_path(path: &str) -> Result<String> {
     let path = path.trim();
