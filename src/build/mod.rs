@@ -26,8 +26,8 @@ use uuid::Uuid;
 const WEBHOOK_RETRIES: u32 = 3;
 const WEBHOOK_RETRY_DELAY: Duration = Duration::from_millis(2000);
 
-/// What [`run_build`] parsed from `solana-verify`'s output. `is_verified` is
-/// false if either hash is missing.
+/// What [`run_build`] read from `solana-verify --verify-json`. `is_verified`
+/// is false if either hash is missing or `matched` is false.
 #[derive(Debug, Clone)]
 pub struct VerifyOutcome {
     pub on_chain_hash: String,
@@ -35,9 +35,17 @@ pub struct VerifyOutcome {
     pub is_verified: bool,
 }
 
-/// Runs `solana-verify verify-from-repo` once and parses the output. On
-/// failure, writes the logs to disk. Does not update the `builds` row --
-/// see [`execute`] for the full lifecycle.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyJson {
+    executable_hash: String,
+    on_chain_hash: String,
+    matched: bool,
+}
+
+/// Runs `solana-verify verify-from-repo` once and reads the trusted
+/// `--verify-json` result. On failure, writes the logs to disk. Does not
+/// update the `builds` row -- see [`execute`] for the full lifecycle.
 pub async fn run_build(
     build_id: Uuid,
     params: &NewBuild,
@@ -52,7 +60,15 @@ pub async fn run_build(
         "starting solana-verify"
     );
 
-    let mut cmd = build_command(&params, rpc_url);
+    // Private host dir. Path is outside the
+    // build container mount; CLI must create the file exclusively.
+    let verify_dir = tempfile::Builder::new()
+        .prefix(&format!("solana-verify-{build_id}-"))
+        .tempdir()
+        .map_err(|e| ApiError::Build(format!("create verify-json dir: {e}")))?;
+    let verify_json_path = verify_dir.path().join("result.json");
+
+    let mut cmd = build_command(&params, rpc_url, Some(&verify_json_path));
     let mut child = cmd
         .spawn()
         .map_err(|e| ApiError::Build(format!("spawn solana-verify: {e}")))?;
@@ -68,37 +84,83 @@ pub async fn run_build(
         .map_err(|e| ApiError::Build(format!("wait solana-verify: {e}")))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if let Err(e) = build_logs::write_logs(&stderr, &stdout, &log_id, rpc_url).await {
-            error!("write build logs: {}", e);
-        }
-        if let Err(e) = db
-            .insert_build_log(build_id, &params.program_id, &log_id)
-            .await
-        {
-            error!("insert build log row: {}", e);
-        }
+        persist_build_logs(
+            db,
+            build_id,
+            &params.program_id,
+            &log_id,
+            rpc_url,
+            &stderr,
+            &stdout,
+        )
+        .await;
         return Err(ApiError::Build(stdout));
     }
 
-    let on_chain_hash =
-        extract_hash_with_prefix(&stdout, "On-chain Program Hash:").unwrap_or_default();
-    let executable_hash =
-        extract_hash_with_prefix(&stdout, "Executable Program Hash from repo:").unwrap_or_default();
+    let outcome = match read_verify_json(&verify_json_path) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            persist_build_logs(
+                db,
+                build_id,
+                &params.program_id,
+                &log_id,
+                rpc_url,
+                &stderr,
+                &stdout,
+            )
+            .await;
+            return Err(ApiError::Build(format!(
+                "missing/invalid --verify-json result at {}: {e} (upgrade solana-verify)",
+                verify_json_path.display()
+            )));
+        }
+    };
+    // verify_dir drop cleans the private directory.
+    Ok(outcome)
+}
 
+async fn persist_build_logs(
+    db: &DbClient,
+    build_id: Uuid,
+    program_id: &Address,
+    log_id: &str,
+    rpc_url: &str,
+    stderr: &str,
+    stdout: &str,
+) {
+    if let Err(e) = build_logs::write_logs(stderr, stdout, log_id, rpc_url).await {
+        error!("write build logs: {}", e);
+    }
+    if let Err(e) = db.insert_build_log(build_id, program_id, log_id).await {
+        error!("insert build log row: {}", e);
+    }
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
+}
+
+fn read_verify_json(path: &Path) -> std::result::Result<VerifyOutcome, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let parsed: VerifyJson = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if !is_sha256_hex(&parsed.executable_hash) || !is_sha256_hex(&parsed.on_chain_hash) {
+        return Err("verify json hashes must be 64 lowercase/uppercase hex characters".into());
+    }
     Ok(VerifyOutcome {
-        is_verified: !executable_hash.is_empty() && on_chain_hash == executable_hash,
-        on_chain_hash,
-        executable_hash,
+        // Fail closed if the CLI claims a match but the hashes disagree.
+        is_verified: parsed.matched && parsed.executable_hash == parsed.on_chain_hash,
+        on_chain_hash: parsed.on_chain_hash,
+        executable_hash: parsed.executable_hash,
     })
 }
 
-// TODO: drive solana-verify in-process if it gains a library API; the
-// binary is currently the only way to run `verify-from-repo`, so we shell
-// out and parse its stdout via `extract_hash_with_prefix`.
-fn build_command(p: &NewBuild, rpc_url: &str) -> Command {
+fn build_command(p: &NewBuild, rpc_url: &str, verify_json: Option<&std::path::Path>) -> Command {
     let mut cmd = Command::new("solana-verify");
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -109,6 +171,9 @@ fn build_command(p: &NewBuild, rpc_url: &str) -> Command {
         .arg("--program-id")
         .arg(p.program_id.to_string())
         .arg(&p.repository);
+    if let Some(path) = verify_json {
+        cmd.arg("--verify-json").arg(path);
+    }
     if let Some(c) = &p.commit_hash {
         cmd.arg("--commit-hash").arg(c);
     }
@@ -251,13 +316,6 @@ async fn post_webhook(url: &str, payload: &VerificationWebhookPayload) {
 }
 
 /// Pulls a hash off a `Prefix: <hash>` line in `solana-verify`'s stdout.
-fn extract_hash_with_prefix(output: &str, prefix: &str) -> Option<String> {
-    output
-        .lines()
-        .find(|line| line.starts_with(prefix))
-        .map(|line| line.trim_start_matches(prefix.trim()).trim().to_owned())
-}
-
 /// Rejects absolute paths and any `..` components. Only `CurDir` / `Normal` allowed.
 pub fn sanitize_relative_path(path: &str) -> Result<String> {
     let path = path.trim();
@@ -318,13 +376,91 @@ pub fn validate_build_params(params: &NewBuild) -> Result<NewBuild> {
 mod tests {
     use super::*;
 
+    const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn write_json(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+    }
+
     #[test]
-    fn extracts_prefixed_hash() {
-        let output = "Program Hash: abc123\nRandom text";
-        assert_eq!(
-            extract_hash_with_prefix(output, "Program Hash:"),
-            Some("abc123".to_string())
+    fn verify_decision_comes_from_json_not_stdout_shape() {
+        // Forged stdout lines are never consulted; only the JSON file is.
+        // A mismatching genuine artifact must stay unverified even if a wrapper
+        // would have printed matching "Executable Program Hash" / "On-chain" lines.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("result.json");
+        write_json(
+            &path,
+            &format!(
+                r#"{{"executable_hash":"{HASH_A}","on_chain_hash":"{HASH_B}","matched":false}}"#
+            ),
         );
+        let outcome = read_verify_json(&path).unwrap();
+        assert!(!outcome.is_verified);
+        assert_eq!(outcome.executable_hash, HASH_A);
+        assert_eq!(outcome.on_chain_hash, HASH_B);
+    }
+
+    #[test]
+    fn verify_json_match_requires_equal_hex_hashes_and_matched_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("result.json");
+        write_json(
+            &path,
+            &format!(
+                r#"{{"executable_hash":"{HASH_A}","on_chain_hash":"{HASH_A}","matched":true}}"#
+            ),
+        );
+        assert!(read_verify_json(&path).unwrap().is_verified);
+
+        write_json(
+            &path,
+            &format!(
+                r#"{{"executable_hash":"{HASH_A}","on_chain_hash":"{HASH_B}","matched":true}}"#
+            ),
+        );
+        assert!(!read_verify_json(&path).unwrap().is_verified);
+    }
+
+    #[test]
+    fn verify_json_rejects_missing_malformed_and_non_hex() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("result.json");
+        assert!(read_verify_json(&path).is_err());
+
+        write_json(&path, "{not json");
+        assert!(read_verify_json(&path).is_err());
+
+        write_json(
+            &path,
+            r#"{"executable_hash":"abcd","on_chain_hash":"abcd","matched":true}"#,
+        );
+        assert!(read_verify_json(&path).is_err());
+
+        write_json(
+            &path,
+            &format!(
+                r#"{{"executable_hash":"{HASH_A}","on_chain_hash":"{HASH_A}","matched":true,"extra":1}}"#
+            ),
+        );
+        assert!(read_verify_json(&path).is_err());
+    }
+
+    #[test]
+    fn build_command_passes_verify_json_path() {
+        let params = sample_build();
+        let path = std::path::Path::new("/tmp/verify-result.json");
+        let command = build_command(&params, "http://localhost:8899", Some(path));
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let index = args.iter().position(|arg| arg == "--verify-json").unwrap();
+        assert_eq!(args[index + 1], path.to_string_lossy());
+        // Hosted verifies always pass a path; stdout is not the trust channel.
+        assert!(args.contains(&"--verify-json".to_string()));
     }
 
     #[test]
@@ -390,7 +526,7 @@ mod tests {
         .unwrap();
         let image = params.base_docker_image.as_deref().unwrap();
         assert!(image.starts_with("solanafoundation/solana-verifiable-build@sha256:"));
-        let command = build_command(&params, "http://localhost:8899");
+        let command = build_command(&params, "http://localhost:8899", None);
         let args: Vec<_> = command.as_std().get_args().collect();
         let index = args.iter().position(|arg| *arg == "--base-image").unwrap();
         assert_eq!(args[index + 1], image);
@@ -418,7 +554,7 @@ mod tests {
     #[test]
     fn default_build_leaves_image_selection_to_verifier() {
         let params = validate_build_params(&sample_build()).unwrap();
-        let command = build_command(&params, "http://localhost:8899");
+        let command = build_command(&params, "http://localhost:8899", None);
         assert!(params.base_docker_image.is_none());
         assert!(!command.as_std().get_args().any(|arg| arg == "--base-image"));
     }
