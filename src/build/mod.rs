@@ -143,7 +143,7 @@ async fn persist_build_logs(
 fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
+            .all(|b: u8| b.is_ascii_hexdigit())
 }
 
 fn read_verify_json(path: &Path) -> std::result::Result<VerifyOutcome, String> {
