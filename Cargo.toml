@@ -42,6 +42,7 @@ tower-http = { version = "0.6", features = [
   "compression-zstd",
   "validate-request",
 ] }
+tempfile = "3.10.1"
 tower_governor = { version = "0.8.0", features = ["axum"] }
 tracing = "0.1.37"
 tracing-subscriber = { version = "0.3.20", features = ["json", "env-filter"] }
@@ -50,7 +51,6 @@ uuid = { version = "1.4.0", features = ["v4", "fast-rng", "serde"] }
 [dev-dependencies]
 base64 = "0.22"
 http-body-util = "0.1"
-tempfile = "3.10.1"
 testcontainers-modules = { version = "0.15", features = ["postgres"] }
 tower = { version = "0.5", features = ["util"] }
 wiremock = "0.6"
