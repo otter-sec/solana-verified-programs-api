@@ -8,8 +8,6 @@ use solana_client::nonblocking::rpc_client::RpcClient;
 use std::sync::{atomic::AtomicI64, Arc};
 use tokio::sync::Semaphore;
 
-const MAX_CONCURRENT_BUILDS: usize = 2;
-
 #[derive(Clone)]
 pub struct AppState {
     pub db: DbClient,
@@ -37,10 +35,11 @@ impl AppState {
         auth_secret: &str,
         sweep_interval_seconds: u64,
         max_reverifies_per_sweep: usize,
+        max_concurrent_builds: usize,
     ) -> Self {
         Self {
             db,
-            build_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_BUILDS)),
+            build_slots: Arc::new(Semaphore::new(max_concurrent_builds)),
             rpc: Arc::new(RpcClient::new(rpc_url.to_string())),
             rpc_url: rpc_url.into(),
             auth_secret: auth_secret.into(),

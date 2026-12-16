@@ -38,7 +38,7 @@ async fn boot_for_sweep() -> (
     // max_reverifies_per_sweep = 0 keeps the drift-reverify drain inert, so
     // these refresh-path tests stay deterministic without mocking the PDA
     // lookups a reverify would make.
-    let app_state = AppState::new(db.clone(), &rpc_mock.uri(), "sweep-test", 300, 0);
+    let app_state = AppState::new(db.clone(), &rpc_mock.uri(), "sweep-test", 300, 0, 2);
     (db, app_state, rpc_mock, pg)
 }
 

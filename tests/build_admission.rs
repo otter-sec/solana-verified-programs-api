@@ -18,7 +18,7 @@ async fn saturated_requests_do_not_insert_builds_or_consume_more_capacity() {
         .await
         .unwrap();
     db.migrate().await.unwrap();
-    let state = AppState::new(db.clone(), RPC_URL, "test", 300, 5);
+    let state = AppState::new(db.clone(), RPC_URL, "test", 300, 5, 2);
     let slots = state.build_slots.clone();
     let _occupied = slots.clone().acquire_many_owned(2).await.unwrap();
     for _ in 0..3 {
