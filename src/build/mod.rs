@@ -323,9 +323,11 @@ fn output_failure(output: &output::BuildOutput, rpc_url: &str) -> Option<ApiErro
     }
     (!output.status.success()).then(|| {
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let summary: String = build_logs::sanitize_log_content(&stdout, rpc_url, false)
+        let sanitized = build_logs::sanitize_log_content(&stdout, rpc_url, false);
+        let char_count = sanitized.chars().count();
+        let summary: String = sanitized
             .chars()
-            .take(ERROR_SUMMARY_CHARS)
+            .skip(char_count.saturating_sub(ERROR_SUMMARY_CHARS))
             .collect();
 
         ApiError::Build(format!(
@@ -359,9 +361,9 @@ mod tests {
     #[tokio::test]
     async fn successful_process_with_matching_hashes_is_rejected_when_truncated() {
         let hash = "a".repeat(64);
-        let bytes = (MAX_BUILD_OUTPUT_BYTES + 1).to_string();
+        let bytes = MAX_BUILD_OUTPUT_BYTES.to_string();
         let output = capture_script(
-            "printf 'On-chain Program Hash: %s\nExecutable Program Hash from repo: %s\n' \"$1\" \"$1\"; head -c \"$2\" /dev/zero; exit 0",
+            "head -c \"$2\" /dev/zero; printf '\nOn-chain Program Hash: %s\nExecutable Program Hash from repo: %s\n' \"$1\" \"$1\"; exit 0",
             &[&hash, &bytes],
         )
         .await;
@@ -396,7 +398,7 @@ mod tests {
         assert!(!output.truncated);
         let error = output_failure(&output, rpc).unwrap().to_string();
         assert!(error.contains("exit status: 5"));
-        assert!(error.ends_with(&format!("{prefix}https://api.mainnet-beta.")));
+        assert!(error.ends_with("https://api.mainnet-beta.solana.com"));
         assert!(!error.contains("private.example"));
         assert!(!error.contains("key=secret"));
         assert!(error.chars().count() <= ERROR_SUMMARY_CHARS + 100);

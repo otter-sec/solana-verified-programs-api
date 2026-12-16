@@ -57,15 +57,82 @@ async fn respond_to_prompt(mut stdin: impl AsyncWrite + Unpin) -> Result<()> {
     Ok(())
 }
 
+/// Ring buffer that keeps the last `max_bytes` of stdout/stderr.
+struct TailBuf {
+    bytes: Vec<u8>,
+    stderr_flags: Vec<bool>,
+    start: usize,
+    len: usize,
+    truncated: bool,
+}
+
+impl TailBuf {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            bytes: vec![0; max_bytes],
+            stderr_flags: vec![false; max_bytes],
+            start: 0,
+            len: 0,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, is_stderr: bool, chunk: &[u8]) {
+        let max = self.bytes.len();
+        if chunk.is_empty() {
+            return;
+        }
+        if max == 0 {
+            self.truncated = true;
+            return;
+        }
+
+        let chunk = if chunk.len() > max {
+            self.truncated = true;
+            &chunk[chunk.len() - max..]
+        } else {
+            chunk
+        };
+
+        for &byte in chunk {
+            if self.len == max {
+                self.start = (self.start + 1) % max;
+                self.len -= 1;
+                self.truncated = true;
+            }
+            let idx = (self.start + self.len) % max;
+            self.bytes[idx] = byte;
+            self.stderr_flags[idx] = is_stderr;
+            self.len += 1;
+        }
+    }
+
+    fn split(self) -> (Vec<u8>, Vec<u8>, bool) {
+        let max = self.bytes.len();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        for offset in 0..self.len {
+            let idx = if max == 0 {
+                0
+            } else {
+                (self.start + offset) % max
+            };
+            if self.stderr_flags[idx] {
+                err.push(self.bytes[idx]);
+            } else {
+                out.push(self.bytes[idx]);
+            }
+        }
+        (out, err, self.truncated)
+    }
+}
+
 async fn drain(
     stdout: &mut (impl AsyncRead + Unpin),
     stderr: &mut (impl AsyncRead + Unpin),
     max_bytes: usize,
 ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-
-    let mut truncated = false;
+    let mut tail = TailBuf::new(max_bytes);
     let mut stdout_done = false;
     let mut stderr_done = false;
 
@@ -73,13 +140,12 @@ async fn drain(
     let mut err_chunk = [0; 8192];
 
     while !stdout_done || !stderr_done {
-        let remaining = max_bytes - out.len() - err.len();
-        let (read, chunk, dest, done) = tokio::select! {
+        let (read, chunk, is_stderr, done) = tokio::select! {
             result = stdout.read(&mut out_chunk), if !stdout_done => {
-                (result, &out_chunk, &mut out, &mut stdout_done)
+                (result, &out_chunk, false, &mut stdout_done)
             }
             result = stderr.read(&mut err_chunk), if !stderr_done => {
-                (result, &err_chunk, &mut err, &mut stderr_done)
+                (result, &err_chunk, true, &mut stderr_done)
             }
         };
 
@@ -89,17 +155,17 @@ async fn drain(
             continue;
         }
 
-        dest.extend_from_slice(&chunk[..n.min(remaining)]);
-        truncated |= n > remaining;
+        tail.push(is_stderr, &chunk[..n]);
     }
 
-    Ok((out, err, truncated))
+    Ok(tail.split())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{process::Stdio, time::Duration};
+    use tokio::io::AsyncRead;
 
     async fn run_script(script: &str, limit: usize) -> BuildOutput {
         let mut cmd = Command::new("/bin/sh");
@@ -139,6 +205,67 @@ mod tests {
             assert_eq!(output.stdout.len() + output.stderr.len(), limit);
             assert_eq!(output.truncated, truncated, "{script}");
         }
+    }
+
+    struct OneByteReader {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl AsyncRead for OneByteReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.pos < self.data.len() && buf.remaining() > 0 {
+                buf.put_slice(&self.data[self.pos..self.pos + 1]);
+                self.pos += 1;
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn fragmented_reads_keep_the_tail_without_per_read_buffers() {
+        let mut stdout = OneByteReader {
+            data: b"ABCD".to_vec(),
+            pos: 0,
+        };
+        let mut stderr = OneByteReader {
+            data: Vec::new(),
+            pos: 0,
+        };
+        let (out, err, truncated) = drain(&mut stdout, &mut stderr, 3).await.unwrap();
+        assert!(truncated);
+        assert_eq!(out, b"BCD");
+        assert!(err.is_empty());
+
+        let mut stdout = OneByteReader {
+            data: Vec::new(),
+            pos: 0,
+        };
+        let mut stderr = OneByteReader {
+            data: b"xyz".to_vec(),
+            pos: 0,
+        };
+        let (out, err, truncated) = drain(&mut stdout, &mut stderr, 2).await.unwrap();
+        assert!(truncated);
+        assert!(out.is_empty());
+        assert_eq!(err, b"yz");
+    }
+
+    #[tokio::test]
+    async fn keeps_the_tail_when_output_exceeds_the_cap() {
+        let output = run_script(
+            "printf START; head -c 64 /dev/zero | tr '\\0' x; printf END",
+            16,
+        )
+        .await;
+        assert!(output.truncated);
+        assert_eq!(output.stdout.len() + output.stderr.len(), 16);
+        assert!(output.stdout.ends_with(b"END"), "{:?}", output.stdout);
+        assert!(!output.stdout.starts_with(b"START"));
     }
 
     #[tokio::test]

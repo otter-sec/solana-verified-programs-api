@@ -64,7 +64,7 @@ async fn write_logs_in_dir(
     validate_file_name(file_name)?;
 
     if !fs::try_exists(logs_dir).await? {
-        error!("Logs directory does not exist: {}", LOGS_DIR);
+        error!("Logs directory does not exist: {}", logs_dir.display());
         return Err(
             std::io::Error::new(std::io::ErrorKind::NotFound, "Logs directory not found").into(),
         );
@@ -144,19 +144,24 @@ pub(super) fn sanitize_log_content(content: &str, rpc_url: &str, truncated: bool
 
     let mut redacted = content.replace(rpc_url, SOLANA_MAINNET_RPC);
     if truncated {
-        let t = redacted.trim_end_matches(char::REPLACEMENT_CHARACTER);
-        let s = t.len().saturating_sub(rpc_url.len() - 1);
-
-        let f = t
-            .char_indices()
-            .rev()
-            .take_while(|(i, _)| *i >= s)
-            .filter(|(i, _)| rpc_url.starts_with(&t[*i..]))
-            .map(|(i, _)| i)
-            .last();
-        if let Some(i) = f {
-            redacted.truncate(i);
+        // Truncation drops the head, so a partial URL can sit at the start.
+        let trimmed = content.trim_start_matches(char::REPLACEMENT_CHARACTER);
+        let mut strip = 0usize;
+        if !trimmed.starts_with(rpc_url) {
+            for i in trimmed
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(trimmed.len()))
+            {
+                if i == 0 || i >= rpc_url.len() {
+                    continue;
+                }
+                if rpc_url.ends_with(&trimmed[..i]) {
+                    strip = i;
+                }
+            }
         }
+        redacted = trimmed[strip..].replace(rpc_url, SOLANA_MAINNET_RPC);
     }
     redacted
 }
@@ -231,12 +236,13 @@ mod tests {
     fn truncated_url_cut_through_api_key() {
         let rpc_url =
             "https://mainnet.helius-rpc.com/?api-key=01234567-89ab-cdef-0123-456789abcdef";
-        let log = "solana-verify: connecting to https://mainnet.helius-rpc.com/?api-key=0123";
+        let log = "456789abcdef and then the failure";
 
         let scrubbed = sanitize_log_content(log, rpc_url, true);
-        assert_eq!(scrubbed, "solana-verify: connecting to ");
+        assert_eq!(scrubbed, " and then the failure");
         assert!(!scrubbed.contains("api-key"));
         assert!(!scrubbed.contains("helius-rpc"));
+        assert!(!scrubbed.contains("456789abcdef"));
     }
 
     #[test]
@@ -246,12 +252,17 @@ mod tests {
             "https://private.example/key=café-token",
         ] {
             for cut in 1..rpc.len() {
-                let partial = String::from_utf8_lossy(&rpc.as_bytes()[..cut]);
-                let log = format!("complete {rpc} partial {partial}");
+                let suffix = String::from_utf8_lossy(&rpc.as_bytes()[cut..]);
+                let log = format!("{suffix} trailing complete {rpc}");
                 assert_eq!(
                     sanitize_log_content(&log, rpc, true),
-                    format!("complete {SOLANA_MAINNET_RPC} partial "),
+                    format!(" trailing complete {SOLANA_MAINNET_RPC}"),
                     "cut at byte {cut}"
+                );
+                assert_eq!(
+                    sanitize_log_content(&suffix, rpc, true),
+                    "",
+                    "whole retained suffix at cut {cut}"
                 );
             }
             assert_eq!(sanitize_log_content(rpc, rpc, true), SOLANA_MAINNET_RPC);
@@ -280,14 +291,21 @@ mod tests {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .kill_on_drop(true);
+                let keep = rpc.len() - cut;
                 let output = tokio::time::timeout(
                     Duration::from_secs(5),
-                    crate::build::output::run(&mut cmd, "connecting ".len() + cut),
+                    crate::build::output::run(&mut cmd, keep),
                 )
                 .await
                 .unwrap()
                 .unwrap();
                 assert!(output.truncated);
+                let captured = if stream == "out" {
+                    output.stdout.as_slice()
+                } else {
+                    output.stderr.as_slice()
+                };
+                assert_eq!(captured, &rpc.as_bytes()[cut..]);
                 let dir = tempdir().unwrap();
                 let id = Uuid::new_v4().to_string();
                 write_logs_in_dir(
@@ -302,7 +320,18 @@ mod tests {
                 .unwrap();
                 for kind in ["out", "err"] {
                     let content = fs::read_to_string(get_log_path(&id, kind, dir.path())).unwrap();
-                    assert_eq!(content, if kind == stream { "connecting " } else { "" });
+                    if kind == stream {
+                        assert!(
+                            !content.contains("api-key")
+                                && !content.contains("private.example")
+                                && !content.contains("café")
+                                && !content.contains("token")
+                                && !content.contains("secret"),
+                            "leaked rpc fragment in {kind}: {content:?}"
+                        );
+                    } else {
+                        assert_eq!(content, "");
+                    }
                 }
             }
         }
