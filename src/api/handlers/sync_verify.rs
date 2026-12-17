@@ -1,5 +1,7 @@
 use super::async_verify::SolanaProgramBuildParams;
-use super::verify_helpers::{create_and_insert_build, create_internal_error, setup_verification};
+use super::verify_helpers::{
+    admit_build, create_and_insert_build, create_internal_error, setup_verification,
+};
 use crate::{
     api::responses::{
         build_repository_url, ApiResponse, ErrorResponse, JobStatus, Status, StatusResponse,
@@ -68,6 +70,23 @@ async fn process_verification_sync(
         );
     }
 
+    let permit = match admit_build(&state) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
+    match build::spawn_admitted(permit, finish_verification_sync(state, params)).await {
+        Ok(response) => response,
+        Err(error) => {
+            error!("verification task failed: {error}");
+            create_internal_error()
+        }
+    }
+}
+
+async fn finish_verification_sync(
+    state: AppState,
+    params: NewBuild,
+) -> (StatusCode, Json<ApiResponse>) {
     let uuid = match create_and_insert_build(&state.db, &params).await {
         Ok(uuid) => uuid,
         Err(error_response) => return error_response,

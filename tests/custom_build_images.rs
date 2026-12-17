@@ -118,7 +118,7 @@ async fn sweep_rejects_custom_image_before_insertion() {
     )
     .await
     .unwrap();
-    let state = AppState::new(db.clone(), &rpc.uri(), "test-secret", 300, 1);
+    let state = AppState::new(db.clone(), &rpc.uri(), "test-secret", 300, 1, 2);
     sweep::run_once(&state).await.unwrap();
     assert_eq!(rpc.method_call_count("getAccountInfo").await, 1);
     assert_no_builds(&db).await;
@@ -146,7 +146,7 @@ async fn pda_worker_build_path_rejects_custom_image_before_insertion() {
     let rpc = MockRpc::start().await;
     let params = build_pda(&rpc, &["-b", "example/builder:latest"]).await;
     let (_, db, _pg) = boot_with_rpc(&rpc.uri()).await;
-    let state = AppState::new(db.clone(), &rpc.uri(), "test-secret", 300, 1);
+    let state = AppState::new(db.clone(), &rpc.uri(), "test-secret", 300, 1, 2);
     let (status, _) = verified_programs_api::api::handlers::async_verify::process_verification(
         state,
         NewBuild::from(&params),
