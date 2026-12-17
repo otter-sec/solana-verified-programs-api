@@ -106,6 +106,7 @@ fn build_command(p: &NewBuild, rpc_url: &str) -> Command {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .arg("verify-from-repo")
         .arg("--url")
         .arg(rpc_url)
@@ -331,7 +332,7 @@ fn output_failure(output: &output::BuildOutput, rpc_url: &str) -> Option<ApiErro
             .collect();
 
         ApiError::Build(format!(
-            "solana-verify exited with {} : {summary}",
+            "solana-verify exited with {}: {summary}",
             output.status
         ))
     })
@@ -509,6 +510,7 @@ mod tests {
         let params = validate_build_params(&sample_build()).unwrap();
         let command = build_command(&params, "http://localhost:8899");
         assert!(params.base_docker_image.is_none());
+        assert!(command.get_kill_on_drop());
         assert!(!command.as_std().get_args().any(|arg| arg == "--base-image"));
     }
 
