@@ -10,7 +10,7 @@ use crate::{
     errors::{ApiError, Result},
     onchain::{is_program_data_missing, snapshot_programs},
     state::AppState,
-    types::Address,
+    types::{is_public_ip, Address, WebhookUrl},
 };
 use chrono::Utc;
 use solana_client::nonblocking::rpc_client::RpcClient;
@@ -226,12 +226,44 @@ pub async fn finalize_completed(
     }
 }
 
-async fn post_webhook(url: &str, payload: &VerificationWebhookPayload) {
-    let client = match reqwest::Client::builder()
+struct PublicDnsResolver;
+
+fn resolved_addresses_are_public(addrs: &[std::net::SocketAddr]) -> bool {
+    !addrs.is_empty() && addrs.iter().all(|addr| is_public_ip(addr.ip()))
+}
+
+impl reqwest::dns::Resolve for PublicDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if !resolved_addresses_are_public(&addrs) {
+                return Err(
+                    format!("webhook host {host} does not resolve to a public address").into(),
+                );
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn webhook_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(PublicDnsResolver)
         .build()
-    {
+}
+
+async fn post_webhook(url: &str, payload: &VerificationWebhookPayload) {
+    if url.parse::<WebhookUrl>().is_err() {
+        error!("webhook {} rejected: destination is not allowed", url);
+        return;
+    }
+    let client = match webhook_client() {
         Ok(c) => c,
         Err(e) => {
             error!("reqwest build: {}", e);
@@ -317,6 +349,63 @@ pub fn validate_build_params(params: &NewBuild) -> Result<NewBuild> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::dns::Resolve;
+
+    #[tokio::test]
+    async fn webhook_dns_rejects_hosts_resolving_to_loopback() {
+        let name = "localhost".parse().unwrap();
+        assert!(PublicDnsResolver.resolve(name).await.is_err());
+    }
+
+    #[test]
+    fn webhook_dns_rejects_mixed_public_and_private_addresses() {
+        let public = "8.8.8.8:443".parse().unwrap();
+        let private = "10.0.0.1:443".parse().unwrap();
+        let loopback = "127.0.0.1:443".parse().unwrap();
+        let protocol_assignment = "[2001:100::1]:443".parse().unwrap();
+
+        assert!(resolved_addresses_are_public(&[public]));
+        assert!(!resolved_addresses_are_public(&[public, private]));
+        assert!(!resolved_addresses_are_public(&[public, loopback]));
+        assert!(!resolved_addresses_are_public(&[
+            public,
+            protocol_assignment
+        ]));
+        assert!(!resolved_addresses_are_public(&[]));
+    }
+
+    #[tokio::test]
+    async fn webhook_client_does_not_follow_307_or_308_redirects() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for status in [307, 308] {
+            let server = MockServer::start().await;
+            let target = format!("{}/target", server.uri());
+            Mock::given(method("POST"))
+                .and(path("/redirect"))
+                .respond_with(
+                    ResponseTemplate::new(status).insert_header("Location", target.as_str()),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(path("/target"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&server)
+                .await;
+
+            let response = webhook_client()
+                .unwrap()
+                .post(format!("{}/redirect", server.uri()))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            server.verify().await;
+        }
+    }
 
     #[test]
     fn extracts_prefixed_hash() {

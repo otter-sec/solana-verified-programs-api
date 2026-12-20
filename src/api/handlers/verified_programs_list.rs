@@ -1,6 +1,6 @@
 use crate::api::responses::{PaginationMeta, VerifiedProgramListResponse, VerifiedProgramsQuery};
 use crate::db::{DbClient, PER_PAGE};
-use crate::types::{Address, WebhookUrl};
+use crate::types::Address;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -9,15 +9,35 @@ use axum::{
 use std::str::FromStr;
 use tracing::{error, info};
 
-/// Search query must parse as either a Solana address or an https URL
-/// (matching `WebhookUrl`'s rules). Empty input is allowed -- it disables
-/// filtering.
+fn is_repository_url(s: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(s) else {
+        return false;
+    };
+    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => {
+            let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+            host == "localhost"
+                || bare_host == "::1"
+                || bare_host
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        _ => false,
+    }
+}
+
+/// Search query must parse as either a Solana address or a repository URL.
+/// Empty input is allowed -- it disables filtering.
 fn validate_search(s: &str) -> Result<(), &'static str> {
     let s = s.trim();
     if s.is_empty() {
         return Ok(());
     }
-    if Address::from_str(s).is_ok() || WebhookUrl::from_str(s).is_ok() {
+    if Address::from_str(s).is_ok() || is_repository_url(s) {
         return Ok(());
     }
     Err("Search must be a valid Solana address or a valid URL")
@@ -114,4 +134,21 @@ pub(crate) async fn get_verified_programs_list_paginated(
             error: None,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_accepts_only_loopback_http_hosts() {
+        assert!(validate_search("http://localhost/repo").is_ok());
+        assert!(validate_search("http://127.0.0.1/repo").is_ok());
+        assert!(validate_search("http://127.0.0.2/repo").is_ok());
+        assert!(validate_search("http://[::1]/repo").is_ok());
+        assert!(validate_search("http://127.example.com/repo").is_err());
+        assert!(validate_search("http://github.com/x/y").is_err());
+        assert!(validate_search("https://github.com/x/y").is_ok());
+        assert!(validate_search("").is_ok());
+    }
 }
