@@ -248,21 +248,39 @@ impl reqwest::dns::Resolve for PublicDnsResolver {
     }
 }
 
-fn webhook_client() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
+struct WebhookClient {
+    inner: reqwest::Client,
+}
+
+impl WebhookClient {
+    async fn send(
+        &self,
+        url: &str,
+        payload: &VerificationWebhookPayload,
+    ) -> std::result::Result<reqwest::Response, String> {
+        url.parse::<WebhookUrl>()
+            .map_err(|_| format!("webhook {url} rejected: destination is not allowed"))?;
+        self.inner
+            .post(url)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("webhook {url} send failed: {e}"))
+    }
+}
+
+fn webhook_client() -> reqwest::Result<WebhookClient> {
+    let inner = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .dns_resolver(PublicDnsResolver)
-        .build()
+        .build()?;
+    Ok(WebhookClient { inner })
 }
 
 async fn post_webhook(url: &str, payload: &VerificationWebhookPayload) {
-    if url.parse::<WebhookUrl>().is_err() {
-        error!("webhook {} rejected: destination is not allowed", url);
-        return;
-    }
     let client = match webhook_client() {
         Ok(c) => c,
         Err(e) => {
@@ -270,11 +288,15 @@ async fn post_webhook(url: &str, payload: &VerificationWebhookPayload) {
             return;
         }
     };
+    if url.parse::<WebhookUrl>().is_err() {
+        error!("webhook {} rejected: destination is not allowed", url);
+        return;
+    }
     for attempt in 0..WEBHOOK_RETRIES {
-        match client.post(url).json(payload).send().await {
+        match client.send(url, payload).await {
             Ok(r) if r.status().is_success() => return,
             Ok(r) => error!("webhook {} returned {}", url, r.status()),
-            Err(e) => error!("webhook {} send failed: {}", url, e),
+            Err(e) => error!("{}", e),
         }
         if attempt + 1 < WEBHOOK_RETRIES {
             tokio::time::sleep(WEBHOOK_RETRY_DELAY).await;
@@ -375,6 +397,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn webhook_client_rejects_private_ip_without_url_validation() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(path("/callback"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = webhook_client().unwrap();
+        let payload = VerificationWebhookPayload {
+            request_id: String::new(),
+            status: JobStatus::Completed,
+            is_verified: None,
+            program_id: None,
+            on_chain_hash: None,
+            executable_hash: None,
+            verified_at: None,
+            error: None,
+        };
+        for url in [
+            format!("{}/callback", server.uri()),
+            "https://127.0.0.1/callback".to_string(),
+            "https://10.0.0.1/callback".to_string(),
+            "https://[::1]/callback".to_string(),
+            "http://8.8.8.8/callback".to_string(),
+        ] {
+            assert!(
+                client.send(&url, &payload).await.is_err(),
+                "{url} should be rejected"
+            );
+        }
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn webhook_client_does_not_follow_307_or_308_redirects() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -396,8 +456,12 @@ mod tests {
                 .mount(&server)
                 .await;
 
+            // The local test server uses a loopback address, which the webhook
+            // sender rejects. Use the configured client directly to check that
+            // it does not follow redirects.
             let response = webhook_client()
                 .unwrap()
+                .inner
                 .post(format!("{}/redirect", server.uri()))
                 .send()
                 .await

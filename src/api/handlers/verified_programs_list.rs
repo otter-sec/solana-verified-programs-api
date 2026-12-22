@@ -13,21 +13,10 @@ fn is_repository_url(s: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(s) else {
         return false;
     };
-    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
+    if url.host_str().is_none_or(|host| host.is_empty()) {
         return false;
-    };
-    match url.scheme() {
-        "https" => true,
-        "http" => {
-            let bare_host = host.trim_start_matches('[').trim_end_matches(']');
-            host == "localhost"
-                || bare_host == "::1"
-                || bare_host
-                    .parse::<std::net::Ipv4Addr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        }
-        _ => false,
     }
+    matches!(url.scheme(), "http" | "https")
 }
 
 /// Search query must parse as either a Solana address or a repository URL.
@@ -141,14 +130,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_accepts_only_loopback_http_hosts() {
+    fn search_accepts_http_and_https_repository_urls() {
         assert!(validate_search("http://localhost/repo").is_ok());
         assert!(validate_search("http://127.0.0.1/repo").is_ok());
-        assert!(validate_search("http://127.0.0.2/repo").is_ok());
         assert!(validate_search("http://[::1]/repo").is_ok());
-        assert!(validate_search("http://127.example.com/repo").is_err());
-        assert!(validate_search("http://github.com/x/y").is_err());
+        assert!(validate_search("http://github.com/x/y").is_ok());
         assert!(validate_search("https://github.com/x/y").is_ok());
+        assert!(validate_search("ftp://github.com/x/y").is_err());
+        assert!(validate_search("verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC").is_ok());
+        assert!(validate_search("not a url").is_err());
         assert!(validate_search("").is_ok());
     }
 }

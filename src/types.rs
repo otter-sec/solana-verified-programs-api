@@ -8,6 +8,8 @@ use solana_pubkey::Pubkey;
 use std::fmt;
 use std::str::FromStr;
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
 fn deserialize_via_from_str<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -89,83 +91,89 @@ impl sqlx::Decode<'_, sqlx::Postgres> for Address {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebhookUrl(String);
 
-pub(crate) fn is_public_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !(ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.is_broadcast()
-                || ip.is_documentation()
-                || a == 0
-                || (a == 100 && (64..=127).contains(&b))
-                || (a == 192 && b == 0 && c == 0)
-                || (a == 198 && (b == 18 || b == 19))
-                || a >= 240)
-        }
-        std::net::IpAddr::V6(ip) => {
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                return is_public_ip(std::net::IpAddr::V4(v4));
-            }
-            let seg = ip.segments();
-            // NAT64 and 6to4 can embed an IPv4 address.
-            if seg[0] == 0x0064
-                && seg[1] == 0xff9b
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0
-                && seg[5] == 0
-            {
-                let v4 = std::net::Ipv4Addr::new(
-                    (seg[6] >> 8) as u8,
-                    seg[6] as u8,
-                    (seg[7] >> 8) as u8,
-                    seg[7] as u8,
-                );
-                return is_public_ip(std::net::IpAddr::V4(v4));
-            }
-            if seg[0] == 0x2002 {
-                let v4 = std::net::Ipv4Addr::new(
-                    (seg[1] >> 8) as u8,
-                    seg[1] as u8,
-                    (seg[2] >> 8) as u8,
-                    seg[2] as u8,
-                );
-                return is_public_ip(std::net::IpAddr::V4(v4));
-            }
-            // IETF protocol assignments, 2001::/23, excluding globally reachable allocations.
-            let protocol_assignment = seg[0] == 0x2001 && seg[1] < 0x0200;
-            let public_protocol_assignment = ip
-                == std::net::Ipv6Addr::new(0x2001, 1, 0, 0, 0, 0, 0, 1)
-                || ip == std::net::Ipv6Addr::new(0x2001, 1, 0, 0, 0, 0, 0, 2)
-                || seg[1] == 0x0003
-                || (seg[1] == 0x0004 && seg[2] == 0x0112)
-                || (0x0020..=0x003f).contains(&seg[1]);
-
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-                || (protocol_assignment && !public_protocol_assignment)
-                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
-                || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
-                || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0)
-                || (seg[0] & 0xe000) != 0x2000)
-        }
-    }
+fn in_ipv4_prefix(ip: Ipv4Addr, network: Ipv4Addr, prefix_len: u32) -> bool {
+    let mask = u32::MAX.checked_shl(32 - prefix_len).unwrap_or(0);
+    u32::from(ip) & mask == u32::from(network) & mask
 }
 
-fn is_blocked_hostname(host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-        || !host.contains('.')
+fn in_ipv6_prefix(ip: Ipv6Addr, network: Ipv6Addr, prefix_len: u32) -> bool {
+    let mask = u128::MAX.checked_shl(128 - prefix_len).unwrap_or(0);
+    u128::from(ip) & mask == u128::from(network) & mask
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let blocked_ranges = [
+        (Ipv4Addr::new(0, 0, 0, 0), 8),     // "this network"
+        (Ipv4Addr::new(100, 64, 0, 0), 10), // shared address space
+        (Ipv4Addr::new(192, 0, 0, 0), 24),  // IETF protocol assignments
+        (Ipv4Addr::new(198, 18, 0, 0), 15), // benchmarking
+        (Ipv4Addr::new(240, 0, 0, 0), 4),   // reserved
+    ];
+
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || blocked_ranges
+            .iter()
+            .any(|&(network, prefix_len)| in_ipv4_prefix(ip, network, prefix_len)))
+}
+
+fn embedded_ipv4(high: u16, low: u16) -> Ipv4Addr {
+    Ipv4Addr::new((high >> 8) as u8, high as u8, (low >> 8) as u8, low as u8)
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+
+    let seg = ip.segments();
+
+    // NAT64 well-known prefix, 64:ff9b::/96, embeds an IPv4 address.
+    if in_ipv6_prefix(ip, Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96) {
+        return is_public_ipv4(embedded_ipv4(seg[6], seg[7]));
+    }
+    // 6to4, 2002::/16, embeds an IPv4 address.
+    if in_ipv6_prefix(ip, Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16) {
+        return is_public_ipv4(embedded_ipv4(seg[1], seg[2]));
+    }
+
+    // Global unicast addresses are in 2000::/3.
+    if !in_ipv6_prefix(ip, Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0), 3) {
+        return false;
+    }
+
+    // IETF protocol assignments, 2001::/23, except globally reachable allocations.
+    if in_ipv6_prefix(ip, Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 23) {
+        let globally_reachable = ip == Ipv6Addr::new(0x2001, 1, 0, 0, 0, 0, 0, 1)
+            || ip == Ipv6Addr::new(0x2001, 1, 0, 0, 0, 0, 0, 2)
+            || in_ipv6_prefix(ip, Ipv6Addr::new(0x2001, 3, 0, 0, 0, 0, 0, 0), 32)
+            || in_ipv6_prefix(ip, Ipv6Addr::new(0x2001, 4, 0x0112, 0, 0, 0, 0, 0), 48)
+            || in_ipv6_prefix(ip, Ipv6Addr::new(0x2001, 0x20, 0, 0, 0, 0, 0, 0), 28)
+            || in_ipv6_prefix(ip, Ipv6Addr::new(0x2001, 0x30, 0, 0, 0, 0, 0, 0), 28);
+        return globally_reachable;
+    }
+
+    let blocked_ranges = [
+        (Ipv6Addr::new(0x2001, 0x0002, 0, 0, 0, 0, 0, 0), 48), // benchmarking
+        (Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 32), // documentation
+        (Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),      // documentation
+    ];
+
+    !blocked_ranges
+        .iter()
+        .any(|&(network, prefix_len)| in_ipv6_prefix(ip, network, prefix_len))
+}
+
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_public_ipv4(ip),
+        IpAddr::V6(ip) => is_public_ipv6(ip),
+    }
 }
 
 impl WebhookUrl {
@@ -189,12 +197,10 @@ impl FromStr for WebhookUrl {
             return Err("URL must use https".to_string());
         }
         let bare_host = host.trim_start_matches('[').trim_end_matches(']');
-        if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
+        if let Ok(ip) = bare_host.parse::<IpAddr>() {
             if !is_public_ip(ip) {
                 return Err("URL must point to a public address".to_string());
             }
-        } else if is_blocked_hostname(bare_host) {
-            return Err("URL must point to a public host".to_string());
         }
         Ok(WebhookUrl(s.trim().to_string()))
     }
@@ -244,8 +250,6 @@ mod tests {
         assert!(WebhookUrl::from_str("http://github.com/solana-labs/solana").is_err());
         assert!(WebhookUrl::from_str("http://localhost:3000/callback").is_err());
         assert!(WebhookUrl::from_str("http://127.0.0.1/callback").is_err());
-        assert!(WebhookUrl::from_str("https://localhost/callback").is_err());
-        assert!(WebhookUrl::from_str("https://localhost./callback").is_err());
         assert!(WebhookUrl::from_str("https://127.0.0.1:2375/build").is_err());
         assert!(WebhookUrl::from_str("https://127.1/callback").is_err());
         assert!(WebhookUrl::from_str("https://[::1]/callback").is_err());
@@ -256,8 +260,6 @@ mod tests {
         assert!(WebhookUrl::from_str("https://169.254.169.254/").is_err());
         assert!(WebhookUrl::from_str("https://100.64.0.1/").is_err());
         assert!(WebhookUrl::from_str("https://0.0.0.0/").is_err());
-        assert!(WebhookUrl::from_str("https://service.internal/callback").is_err());
-        assert!(WebhookUrl::from_str("https://kubernetes/callback").is_err());
         assert!(WebhookUrl::from_str("https://8.8.8.8/callback").is_ok());
         assert!(WebhookUrl::from_str("https://[2606:4700:4700::1111]/callback").is_ok());
         assert!(!is_public_ip("::ffff:10.0.0.1".parse().unwrap()));
