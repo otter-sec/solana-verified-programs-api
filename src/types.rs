@@ -8,6 +8,8 @@ use solana_pubkey::Pubkey;
 use std::fmt;
 use std::str::FromStr;
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
 fn deserialize_via_from_str<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -84,10 +86,95 @@ impl sqlx::Decode<'_, sqlx::Postgres> for Address {
     }
 }
 
-/// URL the API will POST verification results to. `https://` only,
-/// except `http://` is allowed for loopback hosts.
+/// URL the API will POST verification results to. Only public `https://`
+/// destinations are allowed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebhookUrl(String);
+
+fn in_ipv4_prefix(ip: Ipv4Addr, network: Ipv4Addr, prefix_len: u32) -> bool {
+    let mask = u32::MAX.checked_shl(32 - prefix_len).unwrap_or(0);
+    u32::from(ip) & mask == u32::from(network) & mask
+}
+
+fn in_ipv6_prefix(ip: Ipv6Addr, network: Ipv6Addr, prefix_len: u32) -> bool {
+    let mask = u128::MAX.checked_shl(128 - prefix_len).unwrap_or(0);
+    u128::from(ip) & mask == u128::from(network) & mask
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let blocked_ranges = [
+        (Ipv4Addr::new(0, 0, 0, 0), 8),     // "this network"
+        (Ipv4Addr::new(100, 64, 0, 0), 10), // shared address space
+        (Ipv4Addr::new(192, 0, 0, 0), 24),  // IETF protocol assignments
+        (Ipv4Addr::new(198, 18, 0, 0), 15), // benchmarking
+        (Ipv4Addr::new(240, 0, 0, 0), 4),   // reserved
+    ];
+
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || blocked_ranges
+            .iter()
+            .any(|&(network, prefix_len)| in_ipv4_prefix(ip, network, prefix_len)))
+}
+
+fn embedded_ipv4(high: u16, low: u16) -> Ipv4Addr {
+    Ipv4Addr::new((high >> 8) as u8, high as u8, (low >> 8) as u8, low as u8)
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+
+    let seg = ip.segments();
+
+    // NAT64 well-known prefix, 64:ff9b::/96, embeds an IPv4 address.
+    if in_ipv6_prefix(ip, Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96) {
+        return is_public_ipv4(embedded_ipv4(seg[6], seg[7]));
+    }
+    // 6to4, 2002::/16, embeds an IPv4 address.
+    if in_ipv6_prefix(ip, Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16) {
+        return is_public_ipv4(embedded_ipv4(seg[1], seg[2]));
+    }
+
+    // Global unicast addresses are in 2000::/3.
+    if !in_ipv6_prefix(ip, Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0), 3) {
+        return false;
+    }
+
+    // IETF protocol assignments, 2001::/23, except globally reachable allocations.
+    if in_ipv6_prefix(ip, Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 23) {
+        let globally_reachable = ip == Ipv6Addr::new(0x2001, 1, 0, 0, 0, 0, 0, 1)
+            || ip == Ipv6Addr::new(0x2001, 1, 0, 0, 0, 0, 0, 2)
+            || in_ipv6_prefix(ip, Ipv6Addr::new(0x2001, 3, 0, 0, 0, 0, 0, 0), 32)
+            || in_ipv6_prefix(ip, Ipv6Addr::new(0x2001, 4, 0x0112, 0, 0, 0, 0, 0), 48)
+            || in_ipv6_prefix(ip, Ipv6Addr::new(0x2001, 0x20, 0, 0, 0, 0, 0, 0), 28)
+            || in_ipv6_prefix(ip, Ipv6Addr::new(0x2001, 0x30, 0, 0, 0, 0, 0, 0), 28);
+        return globally_reachable;
+    }
+
+    let blocked_ranges = [
+        (Ipv6Addr::new(0x2001, 0x0002, 0, 0, 0, 0, 0, 0), 48), // benchmarking
+        (Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 32), // documentation
+        (Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),      // documentation
+    ];
+
+    !blocked_ranges
+        .iter()
+        .any(|&(network, prefix_len)| in_ipv6_prefix(ip, network, prefix_len))
+}
+
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_public_ipv4(ip),
+        IpAddr::V6(ip) => is_public_ipv6(ip),
+    }
+}
 
 impl WebhookUrl {
     pub fn into_inner(self) -> String {
@@ -106,16 +193,14 @@ impl FromStr for WebhookUrl {
             .host_str()
             .filter(|h| !h.is_empty())
             .ok_or_else(|| "URL must have a valid host".to_string())?;
-        const LOCALHOST_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
-        match url.scheme() {
-            "https" => {}
-            "http" => {
-                let is_localhost = LOCALHOST_HOSTS.contains(&host) || host.starts_with("127.");
-                if !is_localhost {
-                    return Err("URL must use https except for localhost".to_string());
-                }
+        if url.scheme() != "https" {
+            return Err("URL must use https".to_string());
+        }
+        let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare_host.parse::<IpAddr>() {
+            if !is_public_ip(ip) {
+                return Err("URL must point to a public address".to_string());
             }
-            _ => return Err("URL must use http or https scheme".to_string()),
         }
         Ok(WebhookUrl(s.trim().to_string()))
     }
@@ -163,8 +248,50 @@ mod tests {
     fn webhook_url_validation() {
         assert!(WebhookUrl::from_str("https://github.com/solana-labs/solana").is_ok());
         assert!(WebhookUrl::from_str("http://github.com/solana-labs/solana").is_err());
-        assert!(WebhookUrl::from_str("http://localhost:3000/callback").is_ok());
-        assert!(WebhookUrl::from_str("http://127.0.0.1/callback").is_ok());
+        assert!(WebhookUrl::from_str("http://localhost:3000/callback").is_err());
+        assert!(WebhookUrl::from_str("http://127.0.0.1/callback").is_err());
+        assert!(WebhookUrl::from_str("https://127.0.0.1:2375/build").is_err());
+        assert!(WebhookUrl::from_str("https://127.1/callback").is_err());
+        assert!(WebhookUrl::from_str("https://[::1]/callback").is_err());
+        assert!(WebhookUrl::from_str("https://[::ffff:127.0.0.1]/callback").is_err());
+        assert!(WebhookUrl::from_str("https://10.0.0.1/callback").is_err());
+        assert!(WebhookUrl::from_str("https://172.16.0.1/callback").is_err());
+        assert!(WebhookUrl::from_str("https://192.168.1.1/callback").is_err());
+        assert!(WebhookUrl::from_str("https://169.254.169.254/").is_err());
+        assert!(WebhookUrl::from_str("https://100.64.0.1/").is_err());
+        assert!(WebhookUrl::from_str("https://0.0.0.0/").is_err());
+        assert!(WebhookUrl::from_str("https://8.8.8.8/callback").is_ok());
+        assert!(WebhookUrl::from_str("https://[2606:4700:4700::1111]/callback").is_ok());
+        assert!(!is_public_ip("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("fc00::1".parse().unwrap()));
+        assert!(!is_public_ip("fe80::1".parse().unwrap()));
+        assert!(is_public_ip("1.1.1.1".parse().unwrap()));
+        assert!(is_public_ip("64:ff9b::808:808".parse().unwrap()));
+        assert!(!is_public_ip("64:ff9b::7f00:1".parse().unwrap()));
+        assert!(!is_public_ip("64:ff9b::a00:1".parse().unwrap()));
+        assert!(!is_public_ip("64:ff9b:1::808:808".parse().unwrap()));
+        assert!(!is_public_ip("2001:2::1".parse().unwrap()));
+        assert!(!is_public_ip("2001:100::1".parse().unwrap()));
+        assert!(!is_public_ip("2001::1".parse().unwrap()));
+        assert!(!is_public_ip("2001:1::3".parse().unwrap()));
+        assert!(!is_public_ip("2001:10::1".parse().unwrap()));
+        assert!(!is_public_ip("2001:1ff::1".parse().unwrap()));
+        assert!(is_public_ip("2001:1::1".parse().unwrap()));
+        assert!(is_public_ip("2001:1::2".parse().unwrap()));
+        assert!(is_public_ip("2001:3::1".parse().unwrap()));
+        assert!(is_public_ip("2001:4:112::1".parse().unwrap()));
+        assert!(is_public_ip("2001:20::1".parse().unwrap()));
+        assert!(is_public_ip("2001:30::1".parse().unwrap()));
+        assert!(is_public_ip("2001:200::1".parse().unwrap()));
+        assert!(WebhookUrl::from_str("https://[2001:100::1]/callback").is_err());
+        assert!(!is_public_ip("3fff::1".parse().unwrap()));
+        assert!(!is_public_ip("3fff:fff::1".parse().unwrap()));
+        assert!(is_public_ip("3fff:1000::1".parse().unwrap()));
+        assert!(is_public_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(WebhookUrl::from_str("https://[64:ff9b::808:808]/callback").is_ok());
+        assert!(WebhookUrl::from_str("https://[64:ff9b::7f00:1]/callback").is_err());
+        assert!(WebhookUrl::from_str("https://[2001:2::1]/callback").is_err());
+        assert!(WebhookUrl::from_str("https://[3fff::1]/callback").is_err());
         assert!(WebhookUrl::from_str("ftp://github.com/solana-labs/solana").is_err());
         assert!(WebhookUrl::from_str("github.com/solana-labs/solana").is_err());
         assert!(WebhookUrl::from_str("").is_err());
