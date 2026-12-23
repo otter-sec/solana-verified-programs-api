@@ -26,6 +26,29 @@ use uuid::Uuid;
 const WEBHOOK_RETRIES: u32 = 3;
 const WEBHOOK_RETRY_DELAY: Duration = Duration::from_millis(2000);
 
+/// The only variables `solana-verify` inherits.
+/// Everything else stays in the API process
+const BUILD_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "DOCKER_HOST",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+    "DOCKER_CONFIG",
+    "DOCKER_DEFAULT_PLATFORM",
+    "SVB_DOCKER_MEMORY_LIMIT",
+    "SVB_DOCKER_CPU_LIMIT",
+];
+
 /// What [`run_build`] parsed from `solana-verify`'s output. `is_verified` is
 /// false if either hash is missing.
 #[derive(Debug, Clone)]
@@ -100,6 +123,7 @@ pub async fn run_build(
 // out and parse its stdout via `extract_hash_with_prefix`.
 fn build_command(p: &NewBuild, rpc_url: &str) -> Command {
     let mut cmd = Command::new("solana-verify");
+    restrict_build_env(&mut cmd);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -109,11 +133,12 @@ fn build_command(p: &NewBuild, rpc_url: &str) -> Command {
         .arg("--program-id")
         .arg(p.program_id.to_string())
         .arg(&p.repository);
+    // `--flag=value` keeps values starting with `-` from being parsed as another flag
     if let Some(c) = &p.commit_hash {
-        cmd.arg("--commit-hash").arg(c);
+        cmd.arg(format!("--commit-hash={c}"));
     }
     if let Some(lib) = &p.lib_name {
-        cmd.arg("--library-name").arg(lib);
+        cmd.arg(format!("--library-name={lib}"));
     }
     if let Some(image) = &p.base_docker_image {
         cmd.arg("--base-image").arg(image);
@@ -122,16 +147,16 @@ fn build_command(p: &NewBuild, rpc_url: &str) -> Command {
         cmd.arg(format!("--cargo-build-sbf-args={sbf_args}"));
     }
     if let Some(mp) = &p.mount_path {
-        cmd.arg("--mount-path").arg(mp);
+        cmd.arg(format!("--mount-path={mp}"));
     }
     if let Some(wp) = &p.workspace_path {
-        cmd.arg("--workspace-path").arg(wp);
+        cmd.arg(format!("--workspace-path={wp}"));
     }
     if p.bpf_flag {
         cmd.arg("--bpf");
     }
     if let Some(a) = &p.arch {
-        cmd.arg("--arch").arg(a);
+        cmd.arg(format!("--arch={a}"));
     }
     if let Some(args) = &p.cargo_args {
         if !args.is_empty() {
@@ -139,6 +164,20 @@ fn build_command(p: &NewBuild, rpc_url: &str) -> Command {
         }
     }
     cmd
+}
+
+fn restrict_build_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for key in BUILD_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    // solana-verify reads Cargo.toml and Cargo.lock from the clone on the API
+    // host, so repository symlinks are checked out as plain files
+    cmd.env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.symlinks")
+        .env("GIT_CONFIG_VALUE_0", "false");
 }
 
 /// End-to-end async build. What gets `tokio::spawn`ed by the verify handlers.
@@ -312,7 +351,8 @@ fn extract_hash_with_prefix(output: &str, prefix: &str) -> Option<String> {
         .map(|line| line.trim_start_matches(prefix.trim()).trim().to_owned())
 }
 
-/// Rejects absolute paths and any `..` components. Only `CurDir` / `Normal` allowed.
+/// Rejects absolute paths, any `..` components and components starting with
+/// `-`. Only `CurDir` / `Normal` allowed
 pub fn sanitize_relative_path(path: &str) -> Result<String> {
     let path = path.trim();
     let p = Path::new(path);
@@ -329,6 +369,11 @@ pub fn sanitize_relative_path(path: &str) -> Result<String> {
     for component in p.components() {
         match component {
             Component::CurDir => {}
+            Component::Normal(part) if part.to_string_lossy().starts_with('-') => {
+                return Err(ApiError::BadRequest(
+                    "path components must not start with '-'".to_string(),
+                ));
+            }
             Component::Normal(part) => normal.push(part),
             Component::ParentDir => {
                 return Err(ApiError::BadRequest(
@@ -347,6 +392,20 @@ pub fn sanitize_relative_path(path: &str) -> Result<String> {
 /// Pins approved images and normalizes repository-relative build paths.
 pub fn validate_build_params(params: &NewBuild) -> Result<NewBuild> {
     let mut params = params.clone();
+    if params.repository.trim_start().starts_with('-') {
+        return Err(ApiError::BadRequest(
+            "repository must not start with '-'".to_string(),
+        ));
+    }
+    if params
+        .commit_hash
+        .as_deref()
+        .is_some_and(|c| c.trim_start().starts_with('-'))
+    {
+        return Err(ApiError::BadRequest(
+            "commit hash must not start with '-'".to_string(),
+        ));
+    }
     params.base_docker_image = params
         .base_docker_image
         .as_deref()
@@ -469,6 +528,77 @@ mod tests {
             assert_eq!(response.status().as_u16(), status);
             server.verify().await;
         }
+    }
+
+    #[tokio::test]
+    async fn build_env_only_passes_allowlisted_variables() {
+        let mut cmd = Command::new("env");
+        restrict_build_env(&mut cmd);
+        let output = cmd.output().await.unwrap();
+        assert!(output.status.success());
+        let env = String::from_utf8(output.stdout).unwrap();
+        let keys: Vec<&str> = env
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, _)| k)
+            .collect();
+
+        // cargo sets CARGO_MANIFEST_DIR for the test process.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        assert!(!keys.contains(&"CARGO_MANIFEST_DIR"));
+        for key in &keys {
+            assert!(
+                BUILD_ENV_ALLOWLIST.contains(key) || key.starts_with("GIT_CONFIG_"),
+                "unexpected variable passed to the build: {key}"
+            );
+        }
+        assert!(env.contains("GIT_CONFIG_KEY_0=core.symlinks"));
+        assert!(env.contains("GIT_CONFIG_VALUE_0=false"));
+    }
+
+    #[tokio::test]
+    async fn build_clone_checks_out_symlinks_as_plain_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, "SECRET_VALUE").unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        std::os::unix::fs::symlink(&secret, repo.join("Cargo.lock")).unwrap();
+
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "Cargo.lock"]);
+        git(&["commit", "-qm", "symlink"]);
+
+        let clone = dir.path().join("clone");
+        let mut cmd = Command::new("git");
+        restrict_build_env(&mut cmd);
+        let status = cmd
+            .arg("clone")
+            .arg("-q")
+            .arg(&repo)
+            .arg(&clone)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+
+        let lock = clone.join("Cargo.lock");
+        assert!(!std::fs::symlink_metadata(&lock).unwrap().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&lock).unwrap(),
+            secret.to_string_lossy()
+        );
     }
 
     #[test]
@@ -609,6 +739,86 @@ mod tests {
         .unwrap();
         assert_eq!(sanitized.mount_path, None);
         assert_eq!(sanitized.workspace_path.as_deref(), Some("packages/bar"));
+    }
+
+    #[test]
+    fn rejects_flag_like_path_components() {
+        for path in [
+            "-y",
+            "--config=/tmp/config.yml",
+            "--mount-path=/etc",
+            "./--remote",
+            "programs/-x",
+        ] {
+            assert!(sanitize_relative_path(path).is_err(), "accepted {path}");
+            let params = NewBuild {
+                workspace_path: Some(path.into()),
+                ..sample_build()
+            };
+            assert!(validate_build_params(&params).is_err(), "accepted {path}");
+        }
+        assert_eq!(
+            sanitize_relative_path("programs/a-b").unwrap(),
+            "programs/a-b"
+        );
+    }
+
+    #[test]
+    fn rejects_flag_like_repository_and_commit_hash() {
+        for value in ["--config=/tmp/config.yml", " -y"] {
+            let repository = NewBuild {
+                repository: value.into(),
+                ..sample_build()
+            };
+            assert!(
+                validate_build_params(&repository).is_err(),
+                "accepted {value}"
+            );
+            let commit = NewBuild {
+                commit_hash: Some(value.into()),
+                ..sample_build()
+            };
+            assert!(validate_build_params(&commit).is_err(), "accepted {value}");
+        }
+        for commit_hash in ["abc1234", "v1.2.3", "main"] {
+            let params = NewBuild {
+                commit_hash: Some(commit_hash.into()),
+                ..sample_build()
+            };
+            assert!(
+                validate_build_params(&params).is_ok(),
+                "rejected {commit_hash}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_values_are_passed_as_single_arguments() {
+        let params = validate_build_params(&NewBuild {
+            commit_hash: Some("abc1234".into()),
+            lib_name: Some("-y".into()),
+            workspace_path: Some("programs/foo".into()),
+            arch: Some("--remote".into()),
+            ..sample_build()
+        })
+        .unwrap();
+        let command = build_command(&params, "http://localhost:8899");
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect();
+        for expected in [
+            "--commit-hash=abc1234",
+            "--library-name=-y",
+            "--workspace-path=programs/foo",
+            "--arch=--remote",
+        ] {
+            assert!(args.contains(&expected), "missing {expected} in {args:?}");
+        }
+        assert!(!args.contains(&"--config=/tmp/config.yml"));
+        assert!(!args.contains(&"-y"));
+        assert!(!args.contains(&"--remote"));
     }
 
     #[test]
