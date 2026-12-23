@@ -313,7 +313,7 @@ mod tests {
             address: Pubkey::default(),
             signer: Pubkey::default(),
             version: String::new(),
-            git_url: String::new(),
+            git_url: "https://github.com/example/repo".to_string(),
             commit: String::new(),
             args: vec![
                 "--library-name".to_string(),

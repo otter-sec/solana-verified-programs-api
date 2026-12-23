@@ -49,6 +49,19 @@ const BUILD_ENV_ALLOWLIST: &[&str] = &[
     "SVB_DOCKER_CPU_LIMIT",
 ];
 
+/// Git settings for the clone `solana-verify` runs on the API host: symlinks
+/// are checked out as plain files and only https remotes are allowed
+const BUILD_GIT_CONFIG: &[(&str, &str)] = &[
+    ("core.symlinks", "false"),
+    ("protocol.allow", "never"),
+    ("protocol.https.allow", "always"),
+];
+
+const ALLOWED_REPOSITORY_HOSTS: &[&str] =
+    &["github.com", "gitlab.com", "bitbucket.org", "codeberg.org"];
+
+const SUPPORTED_ARCHES: &[&str] = &["v0", "v1", "v2", "v3"];
+
 /// What [`run_build`] parsed from `solana-verify`'s output. `is_verified` is
 /// false if either hash is missing.
 #[derive(Debug, Clone)]
@@ -173,11 +186,11 @@ fn restrict_build_env(cmd: &mut Command) {
             cmd.env(key, value);
         }
     }
-    // solana-verify reads Cargo.toml and Cargo.lock from the clone on the API
-    // host, so repository symlinks are checked out as plain files
-    cmd.env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", "core.symlinks")
-        .env("GIT_CONFIG_VALUE_0", "false");
+    cmd.env("GIT_CONFIG_COUNT", BUILD_GIT_CONFIG.len().to_string());
+    for (i, (key, value)) in BUILD_GIT_CONFIG.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{i}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{i}"), value);
+    }
 }
 
 /// End-to-end async build. What gets `tokio::spawn`ed by the verify handlers.
@@ -351,8 +364,8 @@ fn extract_hash_with_prefix(output: &str, prefix: &str) -> Option<String> {
         .map(|line| line.trim_start_matches(prefix.trim()).trim().to_owned())
 }
 
-/// Rejects absolute paths, any `..` components and components starting with
-/// `-`. Only `CurDir` / `Normal` allowed
+/// Rejects absolute paths, any `..` components and components that start with
+/// `-` or use characters other than ASCII letters, digits, `.`, `_` and `-`
 pub fn sanitize_relative_path(path: &str) -> Result<String> {
     let path = path.trim();
     let p = Path::new(path);
@@ -369,9 +382,10 @@ pub fn sanitize_relative_path(path: &str) -> Result<String> {
     for component in p.components() {
         match component {
             Component::CurDir => {}
-            Component::Normal(part) if part.to_string_lossy().starts_with('-') => {
+            Component::Normal(part) if !is_safe_path_component(&part.to_string_lossy()) => {
                 return Err(ApiError::BadRequest(
-                    "path components must not start with '-'".to_string(),
+                    "path components may only use letters, digits, '.', '_' and '-', and must not start with '-'"
+                        .to_string(),
                 ));
             }
             Component::Normal(part) => normal.push(part),
@@ -389,14 +403,50 @@ pub fn sanitize_relative_path(path: &str) -> Result<String> {
     Ok(normal.to_string_lossy().into_owned())
 }
 
+fn is_safe_path_component(part: &str) -> bool {
+    !part.starts_with('-')
+        && part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn validate_repository_url(repository: &str) -> Result<()> {
+    let invalid = || {
+        ApiError::BadRequest(format!(
+            "repository must be an https URL on {} without credentials or a port",
+            ALLOWED_REPOSITORY_HOSTS.join(", ")
+        ))
+    };
+    // git gets the raw string, so reject anything the URL parser would normalize
+    if !repository.starts_with("https://")
+        || repository
+            .chars()
+            .any(|c| !c.is_ascii_graphic() || matches!(c, '\\' | '?' | '#' | '%'))
+    {
+        return Err(invalid());
+    }
+    let url = reqwest::Url::parse(repository).map_err(|_| invalid())?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || !url
+            .host_str()
+            .is_some_and(|host| ALLOWED_REPOSITORY_HOSTS.contains(&host))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn is_valid_lib_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// Pins approved images and normalizes repository-relative build paths.
 pub fn validate_build_params(params: &NewBuild) -> Result<NewBuild> {
     let mut params = params.clone();
-    if params.repository.trim_start().starts_with('-') {
-        return Err(ApiError::BadRequest(
-            "repository must not start with '-'".to_string(),
-        ));
-    }
+    validate_repository_url(&params.repository)?;
     if params
         .commit_hash
         .as_deref()
@@ -404,6 +454,36 @@ pub fn validate_build_params(params: &NewBuild) -> Result<NewBuild> {
     {
         return Err(ApiError::BadRequest(
             "commit hash must not start with '-'".to_string(),
+        ));
+    }
+    if params
+        .lib_name
+        .as_deref()
+        .is_some_and(|lib| !is_valid_lib_name(lib))
+    {
+        return Err(ApiError::BadRequest(
+            "library name may only use letters, digits and '_'".to_string(),
+        ));
+    }
+    if params
+        .arch
+        .as_deref()
+        .is_some_and(|arch| !SUPPORTED_ARCHES.contains(&arch))
+    {
+        return Err(ApiError::BadRequest(format!(
+            "arch must be one of {}",
+            SUPPORTED_ARCHES.join(", ")
+        )));
+    }
+    // solana-verify runs `cargo vendor` on the API host when it sees --offline
+    if params
+        .cargo_args
+        .iter()
+        .flatten()
+        .any(|arg| arg == "--offline")
+    {
+        return Err(ApiError::BadRequest(
+            "--offline is not supported in cargo args".to_string(),
         ));
     }
     params.base_docker_image = params
@@ -583,7 +663,11 @@ mod tests {
         let clone = dir.path().join("clone");
         let mut cmd = Command::new("git");
         restrict_build_env(&mut cmd);
+        let n = BUILD_GIT_CONFIG.len();
         let status = cmd
+            .env("GIT_CONFIG_COUNT", (n + 1).to_string())
+            .env(format!("GIT_CONFIG_KEY_{n}"), "protocol.file.allow")
+            .env(format!("GIT_CONFIG_VALUE_{n}"), "always")
             .arg("clone")
             .arg("-q")
             .arg(&repo)
@@ -742,13 +826,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_flag_like_path_components() {
+    fn rejects_unsafe_path_components() {
         for path in [
             "-y",
             "--config=/tmp/config.yml",
             "--mount-path=/etc",
             "./--remote",
             "programs/-x",
+            "programs/foo bar",
+            "programs/a;b",
+            "programs/$(x)",
+            "programs/é",
         ] {
             assert!(sanitize_relative_path(path).is_err(), "accepted {path}");
             let params = NewBuild {
@@ -760,6 +848,10 @@ mod tests {
         assert_eq!(
             sanitize_relative_path("programs/a-b").unwrap(),
             "programs/a-b"
+        );
+        assert_eq!(
+            sanitize_relative_path("./programs/my_prog.v2").unwrap(),
+            "programs/my_prog.v2"
         );
     }
 
@@ -793,12 +885,73 @@ mod tests {
     }
 
     #[test]
+    fn repository_must_be_https_on_an_allowed_host() {
+        for repository in [
+            "http://github.com/x/y",
+            "ssh://git@github.com/x/y",
+            "git://github.com/x/y",
+            "file:///tmp/repo",
+            "/tmp/repo",
+            "git@github.com:x/y.git",
+            "https://user:pw@github.com/x/y",
+            "https://token@github.com/x/y",
+            "https://github.com:8443/x/y",
+            "",
+            "https://example.com/x/y",
+            "https://github.com.example.com/x/y",
+            "https://127.0.0.1/x/y",
+            "https://10.0.0.1/x/y",
+            "https://[::1]/x/y",
+            "https://169.254.169.254/latest",
+            "https://github.com\\@example.com/x/y",
+            "https:\\\\github.com/x/y",
+            " https://github.com/x/y",
+            "https://github.com/x/y\n",
+            "https://git\thub.com/x/y",
+            "https://github.com/x/y\0",
+            "https://github.com?@example.com/x/y",
+            "https://github.com#@example.com/x/y",
+            "https://github%2ecom/x/y",
+            "https://ｇithub.com/x/y",
+            "https:github.com/x/y",
+            "https:/github.com/x/y",
+            "HTTPS://github.com/x/y",
+        ] {
+            let params = NewBuild {
+                repository: repository.into(),
+                ..sample_build()
+            };
+            assert!(
+                validate_build_params(&params).is_err(),
+                "accepted {repository}"
+            );
+        }
+        for repository in [
+            "https://github.com/x/y",
+            "https://gitlab.com/a/b.git",
+            "https://github.com:443/x/y",
+            "https://GitHub.com/x/y",
+            "https://bitbucket.org/a/b",
+            "https://codeberg.org/a/b",
+        ] {
+            let params = NewBuild {
+                repository: repository.into(),
+                ..sample_build()
+            };
+            assert!(
+                validate_build_params(&params).is_ok(),
+                "rejected {repository}"
+            );
+        }
+    }
+
+    #[test]
     fn build_values_are_passed_as_single_arguments() {
         let params = validate_build_params(&NewBuild {
             commit_hash: Some("abc1234".into()),
-            lib_name: Some("-y".into()),
+            lib_name: Some("my_program".into()),
             workspace_path: Some("programs/foo".into()),
-            arch: Some("--remote".into()),
+            arch: Some("v1".into()),
             ..sample_build()
         })
         .unwrap();
@@ -810,15 +963,87 @@ mod tests {
             .collect();
         for expected in [
             "--commit-hash=abc1234",
-            "--library-name=-y",
+            "--library-name=my_program",
             "--workspace-path=programs/foo",
-            "--arch=--remote",
+            "--arch=v1",
         ] {
             assert!(args.contains(&expected), "missing {expected} in {args:?}");
         }
-        assert!(!args.contains(&"--config=/tmp/config.yml"));
-        assert!(!args.contains(&"-y"));
-        assert!(!args.contains(&"--remote"));
+    }
+
+    #[tokio::test]
+    async fn build_git_only_allows_https_remotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let file_url = format!("file://{}", repo.display());
+        for (i, source) in [repo.to_string_lossy().into_owned(), file_url]
+            .into_iter()
+            .enumerate()
+        {
+            let mut cmd = Command::new("git");
+            restrict_build_env(&mut cmd);
+            let output = cmd
+                .arg("clone")
+                .arg("-q")
+                .arg(&source)
+                .arg(dir.path().join(format!("clone{i}")))
+                .output()
+                .await
+                .unwrap();
+            assert!(!output.status.success(), "cloned {source}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("not allowed"),
+                "unexpected error for {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_lib_name_arch_and_offline_cargo_arg() {
+        for lib_name in ["", "-y", "my-program", "a b", "lib/name", "name;rm"] {
+            let params = NewBuild {
+                lib_name: Some(lib_name.into()),
+                ..sample_build()
+            };
+            assert!(
+                validate_build_params(&params).is_err(),
+                "accepted lib {lib_name:?}"
+            );
+        }
+        for arch in ["", "v4", "V1", "--remote", "sbf"] {
+            let params = NewBuild {
+                arch: Some(arch.into()),
+                ..sample_build()
+            };
+            assert!(
+                validate_build_params(&params).is_err(),
+                "accepted arch {arch:?}"
+            );
+        }
+        let offline = NewBuild {
+            cargo_args: Some(vec!["--locked".into(), "--offline".into()]),
+            ..sample_build()
+        };
+        assert!(validate_build_params(&offline).is_err());
+
+        let valid = NewBuild {
+            lib_name: Some("My_Program2".into()),
+            arch: Some("v3".into()),
+            cargo_args: Some(vec![
+                "--locked".into(),
+                "--features".into(),
+                "mainnet".into(),
+            ]),
+            ..sample_build()
+        };
+        assert!(validate_build_params(&valid).is_ok());
     }
 
     #[test]

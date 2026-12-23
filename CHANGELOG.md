@@ -5,9 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.0.9] - [2026-12-23]
+## [2.0.9] - 2026-12-23
 
 ### Security
+
+- **Restrict build repositories**: accept only `https://` repository URLs on `github.com`, `gitlab.com`, `bitbucket.org` or `codeberg.org`, without credentials or a port, and allow git to use only https. PDAs pointing at other hosts (e.g. self-hosted GitLab) or `http://` URLs are now rejected and skipped by re-verification; their existing status is unchanged.
+- **Validate build options**: path components may only use letters, digits, `.`, `_` and `-`; `lib_name` may only use letters, digits and `_`; `arch` must be `v0` to `v3`; `--offline` is rejected in cargo args.
 
 - **Harden `solana-verify` builds** ([#162](https://github.com/otter-sec/solana-verified-programs-api/pull/162)): run builds with only the environment variables they need, check out repository symlinks as plain files, pass build options as `--flag=value`, and reject repository, commit hash, and path values starting with `-`.
 
