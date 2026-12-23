@@ -698,7 +698,7 @@ pub fn index() -> Json<Value> {
                         "repository": {
                             "type": "string",
                             "required": true,
-                            "description": "Git repository URL containing the program source code"
+                            "description": "HTTPS Git repository URL on github.com, gitlab.com, bitbucket.org or codeberg.org containing the program source code"
                         },
                         "program_id": {
                             "type": "string",
