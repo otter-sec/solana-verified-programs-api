@@ -1,5 +1,5 @@
 {
-  "solana_verify_version": "v0.6.1",
+  "solana_verify_version": "v0.6.2",
   "images": {
     "1.10.1": "sha256:ee0d8b732fe559e52e2c135ed38749593d2d9d9b44aa482635a0b0f3509cebac",
     "1.10.2": "sha256:124c490b219834873ae7c6863f2a99caa46e2955997090945312093245409ad3",
@@ -291,7 +291,11 @@
     "4.2.0": "sha256:ab0006cccc5bff403fcf5bfb29763c969bfdf7b0cf4b25b9a5a2db1be795e892",
     "4.2.1": "sha256:797c1c7882e5ee53339fbeae6e7b411f791d09647b01817b38b13ef1bb8231ff",
     "4.2.2": "sha256:16053d845922e798ab1852d3fe222faf5a23eeb1db3a13d30b70d6b6e82184ae",
-    "4.3.0": "sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd"
+    "4.3.0": "sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd",
+    "4.3.2": "sha256:c4af3f46594d74759cf6bb0cc0565ec46a1b6abd66272a5bc969601947df4a3a",
+    "4.4.0": "sha256:80ad2dfd7746cc1d89c1def8ee65030daedab59ce7504111c1dffd4d3db8caaa",
+    "4.4.1": "sha256:150ce5cdfdd41cf217b8061552a206a689047ca2e800bc46fc82fb3a9ea871f5",
+    "4.4.2": "sha256:06efdbb110abe38f76b89e0a41ed0605884f854396ae8fafce5ec85cd7603996"
   },
   "legacy_image": "projectserum/build@sha256:75b75eab447ebcca1f471c98583d9b5d82c4be122c470852a022afcf9c98bead"
 }
