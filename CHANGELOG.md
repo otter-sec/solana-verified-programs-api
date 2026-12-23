@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Harden `solana-verify` builds** ([#162](https://github.com/otter-sec/solana-verified-programs-api/pull/162)): run builds with only the environment variables they need, check out repository symlinks as plain files, pass build options as `--flag=value`, and reject repository, commit hash, and path values starting with `-`.
 
+### Changed
+
+- **`solana-verify` version:** updated to `v0.6.2` in `install-verify.sh` ([#164](https://github.com/otter-sec/solana-verified-programs-api/pull/164)). Adds approved build images `4.3.2`, `4.4.0`, `4.4.1` and `4.4.2`.
+
 ## [2.0.8] - 2026-12-22
 
 ### Security
