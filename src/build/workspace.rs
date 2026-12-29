@@ -33,9 +33,13 @@ impl Workspace {
         build_id: Uuid,
         docker: &'static [&'static str],
     ) -> Result<Self> {
-        let dir = root.join(build_id.to_string());
         let failed = |e| ApiError::Build(format!("create build workspace: {e}"));
         fs::create_dir_all(root).await.map_err(failed)?;
+        // solana-verify mounts the resolved working directory
+        let dir = fs::canonicalize(root)
+            .await
+            .map_err(failed)?
+            .join(build_id.to_string());
         fs::create_dir(&dir).await.map_err(failed)?;
         Ok(Self {
             dir: Some(dir),
@@ -77,13 +81,21 @@ pub async fn collect_garbage(root: &Path, max_age: Duration) {
 }
 
 async fn collect_garbage_with(root: &Path, max_age: Duration, docker: &[&str]) {
+    let root = match fs::canonicalize(root).await {
+        Ok(root) => root,
+        Err(e) if e.kind() == ErrorKind::NotFound => return,
+        Err(e) => {
+            error!("resolve build workspace root: {e}");
+            return;
+        }
+    };
     let now = SystemTime::now();
     remove_containers(docker, |source| {
-        build_dir_of(root, source).is_some_and(|dir| is_expired(&dir, now, max_age))
+        build_dir_of(&root, source).is_some_and(|dir| is_expired(&dir, now, max_age))
     })
     .await;
 
-    let mut entries = match fs::read_dir(root).await {
+    let mut entries = match fs::read_dir(&root).await {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return,
         Err(e) => {
@@ -292,7 +304,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let stub = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
-        let dir = root.path().join(id.to_string());
+        let dir = root.path().canonicalize().unwrap().join(id.to_string());
         let (docker, log) = docker_stub(
             stub.path(),
             &[
@@ -315,7 +327,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let stub = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
-        let dir = root.path().join(id.to_string());
+        let dir = root.path().canonicalize().unwrap().join(id.to_string());
         let (docker, log) = docker_stub(stub.path(), &[("mine", &dir.join(".clone"))]);
 
         drop(
@@ -337,11 +349,8 @@ mod tests {
     async fn garbage_collection_removes_only_expired_workspaces_and_their_containers() {
         let root = tempfile::tempdir().unwrap();
         let stub = tempfile::tempdir().unwrap();
-        let (fresh, old, gone) = (
-            root.path().join("fresh"),
-            root.path().join("old"),
-            root.path().join("gone"),
-        );
+        let jobs = root.path().canonicalize().unwrap();
+        let (fresh, old, gone) = (jobs.join("fresh"), jobs.join("old"), jobs.join("gone"));
         std::fs::create_dir(&fresh).unwrap();
         std::fs::create_dir(&old).unwrap();
         std::fs::File::open(&old)
@@ -364,5 +373,28 @@ mod tests {
         assert!(!old.exists());
 
         collect_garbage_with(&root.path().join("missing"), Duration::ZERO, docker).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_matches_containers_through_a_symlinked_root() {
+        let base = tempfile::tempdir().unwrap();
+        let stub = tempfile::tempdir().unwrap();
+        let base_path = base.path().canonicalize().unwrap();
+        let (real, link) = (base_path.join("real"), base_path.join("link"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let id = Uuid::new_v4();
+        let mount = real.join(id.to_string()).join(".clone");
+        let (docker, log) = docker_stub(stub.path(), &[("mine", &mount)]);
+
+        let workspace = Workspace::create_with(&link, id, docker).await.unwrap();
+        assert_eq!(workspace.path(), real.join(id.to_string()));
+        workspace.remove().await;
+        assert_eq!(removed(&log), "-f mine\n");
+
+        collect_garbage_with(&link, Duration::from_secs(3600), docker).await;
+        assert_eq!(removed(&log), "-f mine\n-f mine\n");
     }
 }
