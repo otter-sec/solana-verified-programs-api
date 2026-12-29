@@ -1,48 +1,128 @@
-//! Incremental output capture with one shared stdout/stderr retention budget.
+//! Incremental output capture with one shared stdout/stderr retention budget
+//! and a wall-clock deadline for the whole process group.
 use crate::errors::{ApiError, Result};
-use std::process::ExitStatus;
+use std::{process::ExitStatus, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::Command,
 };
+const REAP_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(super) struct BuildOutput {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub truncated: bool,
+    pub timed_out_after: Option<Duration>,
 }
 
-pub(super) async fn run(cmd: &mut Command, max_bytes: usize) -> Result<BuildOutput> {
+/// SIGKILLs the child's process group (`git`, the `docker` client, ...) when dropped.
+/// Only signalled while the leader is unreaped, so its pid (the group id) can't be reused.
+struct ProcessGroup(Option<u32>);
+
+impl ProcessGroup {
+    fn kill(&self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.0.and_then(|id| libc::pid_t::try_from(id).ok()) {
+            // SAFETY: killpg has no memory-safety preconditions.
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+/// Resolves once the leader has exited, leaving it unreaped.
+#[cfg(unix)]
+async fn leader_exited(pid: Option<u32>) -> Result<()> {
+    let Some(pid) = pid else { return Ok(()) };
+    let failed = |e: String| ApiError::Build(format!("wait solana-verify: {e}"));
+    tokio::task::spawn_blocking(move || {
+        let id = libc::id_t::try_from(pid).map_err(std::io::Error::other)?;
+        loop {
+            // SAFETY: siginfo_t is plain data that waitid fills in.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc =
+                unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    })
+    .await
+    .map_err(|e| failed(e.to_string()))?
+    .map_err(|e| failed(e.to_string()))
+}
+
+#[cfg(not(unix))]
+async fn leader_exited(_pid: Option<u32>) -> Result<()> {
+    Ok(())
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+pub(super) async fn run(
+    cmd: &mut Command,
+    max_bytes: usize,
+    deadline: Duration,
+) -> Result<BuildOutput> {
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd
         .spawn()
         .map_err(|e| ApiError::Build(format!("spawn solana-verify: {e}")))?;
+    let mut group = ProcessGroup(child.id());
 
     let stdin = child.stdin.take();
     let mut stdout = child.stdout.take().expect("stdout must be piped");
     let mut stderr = child.stderr.take().expect("stderr must be piped");
+    let mut tail = TailBuf::new(max_bytes);
 
-    let input = async {
-        if let Some(stdin) = stdin {
-            respond_to_prompt(stdin).await?;
-        }
-        Ok(())
+    let finished = tokio::time::timeout(deadline, async {
+        let input = async {
+            if let Some(stdin) = stdin {
+                respond_to_prompt(stdin).await?;
+            }
+            Ok(())
+        };
+        tokio::try_join!(
+            drain(&mut stdout, &mut stderr, &mut tail),
+            input,
+            leader_exited(group.0)
+        )
+    })
+    .await;
+
+    let timed_out_after = match finished {
+        Ok(result) => result.map(|_| None)?,
+        Err(_) => Some(deadline),
     };
+    group.kill();
+    let status = tokio::time::timeout(REAP_TIMEOUT, child.wait())
+        .await
+        .map_err(|_| ApiError::Build("solana-verify did not exit after SIGKILL".into()))?
+        .map_err(|e| ApiError::Build(format!("wait solana-verify: {e}")))?;
+    group.disarm();
 
-    let wait = async {
-        child
-            .wait()
-            .await
-            .map_err(|e| ApiError::Build(format!("wait solana-verify: {e}")))
-    };
-
-    let ((stdout, stderr, truncated), (), status) =
-        tokio::try_join!(drain(&mut stdout, &mut stderr, max_bytes), input, wait)?;
-
+    let (stdout, stderr, truncated) = tail.split();
     Ok(BuildOutput {
         status,
         stdout,
         stderr,
         truncated,
+        timed_out_after,
     })
 }
 
@@ -130,9 +210,8 @@ impl TailBuf {
 async fn drain(
     stdout: &mut (impl AsyncRead + Unpin),
     stderr: &mut (impl AsyncRead + Unpin),
-    max_bytes: usize,
-) -> Result<(Vec<u8>, Vec<u8>, bool)> {
-    let mut tail = TailBuf::new(max_bytes);
+    tail: &mut TailBuf,
+) -> Result<()> {
     let mut stdout_done = false;
     let mut stderr_done = false;
 
@@ -158,7 +237,7 @@ async fn drain(
         tail.push(is_stderr, &chunk[..n]);
     }
 
-    Ok(tail.split())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -166,6 +245,8 @@ mod tests {
     use super::*;
     use std::{process::Stdio, time::Duration};
     use tokio::io::AsyncRead;
+
+    const TEST_DEADLINE: Duration = Duration::from_secs(60);
 
     async fn run_script(script: &str, limit: usize) -> BuildOutput {
         let mut cmd = Command::new("/bin/sh");
@@ -175,10 +256,72 @@ mod tests {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        tokio::time::timeout(Duration::from_secs(5), run(&mut cmd, limit))
+        tokio::time::timeout(Duration::from_secs(5), run(&mut cmd, limit, TEST_DEADLINE))
             .await
             .expect("output must keep draining after the retention cap")
             .unwrap()
+    }
+
+    fn script_with_pid_file(script: &str, pid_file: &std::path::Path) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script, "output-test"])
+            .arg(pid_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        cmd
+    }
+
+    async fn assert_process_exits(pid_file: &std::path::Path) {
+        let pid: libc::pid_t = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        for _ in 0..100 {
+            // SAFETY: signal 0 only checks that the pid exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("process {pid} is still running");
+    }
+
+    #[tokio::test]
+    async fn deadline_kills_the_process_group_and_keeps_partial_output() {
+        let pid_file = tempfile::NamedTempFile::new().unwrap();
+        let mut cmd = script_with_pid_file(
+            "sleep 30 & echo $! > \"$1\"; printf partial; printf warn >&2; wait",
+            pid_file.path(),
+        );
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(&mut cmd, 100, Duration::from_millis(300)),
+        )
+        .await
+        .expect("deadline must end the build")
+        .unwrap();
+        assert_eq!(output.timed_out_after, Some(Duration::from_millis(300)));
+        assert!(!output.status.success());
+        assert_eq!(output.stdout, b"partial");
+        assert_eq!(output.stderr, b"warn");
+        assert_process_exits(pid_file.path()).await;
+    }
+
+    #[tokio::test]
+    async fn processes_left_in_the_group_are_killed_after_a_normal_exit() {
+        let pid_file = tempfile::NamedTempFile::new().unwrap();
+        let mut cmd = script_with_pid_file(
+            "sleep 30 >/dev/null 2>&1 & echo $! > \"$1\"; printf done",
+            pid_file.path(),
+        );
+        let output = run(&mut cmd, 100, TEST_DEADLINE).await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.timed_out_after, None);
+        assert_eq!(output.stdout, b"done");
+        assert_process_exits(pid_file.path()).await;
     }
 
     #[tokio::test]
@@ -236,7 +379,9 @@ mod tests {
             data: Vec::new(),
             pos: 0,
         };
-        let (out, err, truncated) = drain(&mut stdout, &mut stderr, 3).await.unwrap();
+        let mut tail = TailBuf::new(3);
+        drain(&mut stdout, &mut stderr, &mut tail).await.unwrap();
+        let (out, err, truncated) = tail.split();
         assert!(truncated);
         assert_eq!(out, b"BCD");
         assert!(err.is_empty());
@@ -249,7 +394,9 @@ mod tests {
             data: b"xyz".to_vec(),
             pos: 0,
         };
-        let (out, err, truncated) = drain(&mut stdout, &mut stderr, 2).await.unwrap();
+        let mut tail = TailBuf::new(2);
+        drain(&mut stdout, &mut stderr, &mut tail).await.unwrap();
+        let (out, err, truncated) = tail.split();
         assert!(truncated);
         assert!(out.is_empty());
         assert_eq!(err, b"yz");
@@ -282,10 +429,11 @@ mod tests {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(5), run(&mut cmd, 1024))
-            .await
-            .expect("discarded output must still be drained")
-            .unwrap();
+        let output =
+            tokio::time::timeout(Duration::from_secs(5), run(&mut cmd, 1024, TEST_DEADLINE))
+                .await
+                .expect("discarded output must still be drained")
+                .unwrap();
         assert_eq!(output.status.code(), Some(7));
         assert_eq!(output.stdout.len() + output.stderr.len(), 1024);
         assert!(output.truncated);

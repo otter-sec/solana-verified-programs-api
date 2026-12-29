@@ -25,7 +25,16 @@ pub struct Config {
     /// later cycles.
     #[serde(default = "default_max_reverifies_per_sweep")]
     pub max_reverifies_per_sweep: usize,
+    /// Wall-clock limit for one `solana-verify` run, from clone to hash
+    /// comparison (default: 2700 = 45 min)
+    #[serde(default = "default_build_timeout_seconds")]
+    pub build_timeout_seconds: u64,
+    /// Days to keep failed-build log files and their `build_logs` rows (default: 30)
+    #[serde(default = "default_log_retention_days")]
+    pub log_retention_days: u64,
 }
+
+pub const DEFAULT_BUILD_TIMEOUT_SECONDS: u64 = 45 * 60;
 
 impl Config {
     /// Reads `.env` (if present) and parses the env into a `Config`.
@@ -48,4 +57,12 @@ fn default_db_max_connections() -> u32 {
 /// Default per-sweep re-verification cap: 3 builds
 fn default_max_reverifies_per_sweep() -> usize {
     3
+}
+
+fn default_build_timeout_seconds() -> u64 {
+    DEFAULT_BUILD_TIMEOUT_SECONDS
+}
+
+fn default_log_retention_days() -> u64 {
+    30
 }

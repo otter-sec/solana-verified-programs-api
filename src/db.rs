@@ -717,4 +717,15 @@ impl DbClient {
         .fetch_optional(&self.pool)
         .await?)
     }
+
+    /// Deletes `build_logs` rows created more than `max_age` ago.
+    pub async fn delete_expired_build_logs(&self, max_age: std::time::Duration) -> Result<u64> {
+        Ok(sqlx::query(
+            "DELETE FROM build_logs WHERE created_at < NOW() - make_interval(secs => $1)",
+        )
+        .bind(max_age.as_secs_f64())
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
+    }
 }

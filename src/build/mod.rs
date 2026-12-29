@@ -3,6 +3,7 @@
 mod images;
 pub mod logs;
 mod output;
+pub mod workspace;
 
 use crate::{
     api::responses::VerificationWebhookPayload,
@@ -27,6 +28,10 @@ use uuid::Uuid;
 const MAX_BUILD_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
 const LOG_PERSIST_TIMEOUT: Duration = Duration::from_secs(30);
 const ERROR_SUMMARY_CHARS: usize = 1024;
+const WORKSPACE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Workspaces younger than the build timeout plus this margin may still belong to a running build.
+const CLEANUP_GRACE: Duration = Duration::from_secs(5 * 60);
 
 const WEBHOOK_RETRIES: u32 = 3;
 const WEBHOOK_RETRY_DELAY: Duration = Duration::from_millis(2000);
@@ -48,6 +53,7 @@ pub async fn run_build(
     params: &NewBuild,
     db: &DbClient,
     rpc_url: &str,
+    timeout: Duration,
 ) -> Result<VerifyOutcome> {
     let params = validate_build_params(params)?;
     let log_id = Uuid::new_v4().to_string();
@@ -57,20 +63,44 @@ pub async fn run_build(
         "starting solana-verify"
     );
 
+    let workspace = workspace::Workspace::create(Path::new(workspace::WORK_ROOT), build_id).await?;
     let mut cmd = build_command(&params, rpc_url);
-    let output = output::run(&mut cmd, MAX_BUILD_OUTPUT_BYTES).await?;
+    cmd.current_dir(workspace.path());
+    let result = async {
+        let output = output::run(&mut cmd, MAX_BUILD_OUTPUT_BYTES, timeout).await?;
+        finish_build(build_id, &params, db, rpc_url, &log_id, &output).await
+    }
+    .await;
+    if tokio::time::timeout(WORKSPACE_CLEANUP_TIMEOUT, workspace.remove())
+        .await
+        .is_err()
+    {
+        error!(%build_id, "timed out removing build workspace, periodic cleanup will retry");
+    }
+    result
+}
+
+/// Persists logs for a failed build, or parses the hashes of a successful one.
+async fn finish_build(
+    build_id: Uuid,
+    params: &NewBuild,
+    db: &DbClient,
+    rpc_url: &str,
+    log_id: &str,
+    output: &output::BuildOutput,
+) -> Result<VerifyOutcome> {
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    if let Some(error) = output_failure(&output, rpc_url) {
+    if let Some(error) = output_failure(output, rpc_url) {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let persist = async {
             if let Err(e) =
-                build_logs::write_logs(&stderr, &stdout, &log_id, rpc_url, output.truncated).await
+                build_logs::write_logs(&stderr, &stdout, log_id, rpc_url, output.truncated).await
             {
                 error!("write build logs: {}", e);
             }
             if let Err(e) = db
-                .insert_build_log(build_id, &params.program_id, &log_id)
+                .insert_build_log(build_id, &params.program_id, log_id)
                 .await
             {
                 error!("insert build log row: {}", e);
@@ -112,6 +142,7 @@ fn build_command(p: &NewBuild, rpc_url: &str) -> Command {
         .arg(rpc_url)
         .arg("--program-id")
         .arg(p.program_id.to_string())
+        .arg("--current-dir")
         .arg(&p.repository);
     if let Some(c) = &p.commit_hash {
         cmd.arg("--commit-hash").arg(c);
@@ -153,7 +184,14 @@ pub async fn execute(
     webhook_url: Option<String>,
 ) {
     let program_id = params.program_id;
-    let result = run_build(build_id, &params, &state.db, &state.rpc_url).await;
+    let result = run_build(
+        build_id,
+        &params,
+        &state.db,
+        &state.rpc_url,
+        state.build_timeout,
+    )
+    .await;
     let payload = match &result {
         Ok(out) => {
             finalize_completed(&state.db, &state.rpc, build_id, out, &program_id).await;
@@ -318,7 +356,35 @@ pub fn validate_build_params(params: &NewBuild) -> Result<NewBuild> {
     Ok(params)
 }
 
+/// Periodically removes expired build workspaces, leftover build containers
+/// and failed-build logs older than `log_retention`.
+pub fn spawn_cleanup(db: DbClient, build_timeout: Duration, log_retention: Duration) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(CLEANUP_INTERVAL);
+        loop {
+            ticker.tick().await;
+            workspace::collect_garbage(
+                Path::new(workspace::WORK_ROOT),
+                build_timeout + CLEANUP_GRACE,
+            )
+            .await;
+            build_logs::remove_expired_logs(log_retention).await;
+            match db.delete_expired_build_logs(log_retention).await {
+                Ok(0) => {}
+                Ok(n) => info!("deleted {} expired build log rows", n),
+                Err(e) => error!("delete expired build log rows: {}", e),
+            }
+        }
+    });
+}
+
 fn output_failure(output: &output::BuildOutput, rpc_url: &str) -> Option<ApiError> {
+    if let Some(limit) = output.timed_out_after {
+        return Some(ApiError::Build(format!(
+            "build timed out after {} seconds and was stopped; captured logs are partial",
+            limit.as_secs()
+        )));
+    }
     if output.truncated {
         return Some(ApiError::Build(format!("build output exceeded {MAX_BUILD_OUTPUT_BYTES} byte limit (solana-verify exited with {}); captured logs are truncated", output.status)));
     }
@@ -343,6 +409,14 @@ mod tests {
     use super::*;
 
     async fn capture_script(script: &str, args: &[&str]) -> output::BuildOutput {
+        capture_script_with_deadline(script, args, Duration::from_secs(60)).await
+    }
+
+    async fn capture_script_with_deadline(
+        script: &str,
+        args: &[&str],
+        deadline: Duration,
+    ) -> output::BuildOutput {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", script, "verification-test"])
             .args(args)
@@ -352,11 +426,36 @@ mod tests {
             .kill_on_drop(true);
         tokio::time::timeout(
             Duration::from_secs(5),
-            output::run(&mut cmd, MAX_BUILD_OUTPUT_BYTES),
+            output::run(&mut cmd, MAX_BUILD_OUTPUT_BYTES, deadline),
         )
         .await
         .expect("test process must finish")
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn timed_out_build_fails_even_with_matching_hashes() {
+        let hash = "a".repeat(64);
+        let rpc = "https://private.example/key=secret";
+        let output = capture_script_with_deadline(
+            "printf 'On-chain Program Hash: %s\nExecutable Program Hash from repo: %s\n%s\n' \"$1\" \"$1\" \"$2\"; exec sleep 30",
+            &[&hash, rpc],
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(output.timed_out_after.is_some());
+        let error = output_failure(&output, rpc).unwrap().to_string();
+        assert!(error.contains("timed out after"), "{error}");
+        assert!(!error.contains("key=secret"));
+    }
+
+    #[test]
+    fn build_runs_in_the_api_owned_working_directory() {
+        let command = build_command(&sample_build(), "http://localhost:8899");
+        assert!(command
+            .as_std()
+            .get_args()
+            .any(|arg| arg == "--current-dir"));
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
-use std::net::SocketAddr;
-use verified_programs_api::{api::routes, config, db, state::AppState, sweep};
+use std::{net::SocketAddr, time::Duration};
+use verified_programs_api::{api::routes, build, config, db, state::AppState, sweep};
 
 #[tokio::main]
 async fn main() {
@@ -27,15 +27,23 @@ async fn main() {
         Err(e) => tracing::error!("Failed to clean up orphan builds: {}", e),
     }
 
-    let state = AppState::new(
-        db.clone(),
-        &config.rpc_url,
-        &config.auth_secret,
-        config.sweep_interval_seconds,
-        config.max_reverifies_per_sweep,
-    );
+    let state = AppState {
+        build_timeout: Duration::from_secs(config.build_timeout_seconds),
+        ..AppState::new(
+            db.clone(),
+            &config.rpc_url,
+            &config.auth_secret,
+            config.sweep_interval_seconds,
+            config.max_reverifies_per_sweep,
+        )
+    };
 
     sweep::spawn(state.clone());
+    build::spawn_cleanup(
+        db.clone(),
+        state.build_timeout,
+        Duration::from_secs(config.log_retention_days * 24 * 60 * 60),
+    );
 
     let app = routes::initialize_router(state);
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));

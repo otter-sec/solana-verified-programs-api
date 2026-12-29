@@ -185,11 +185,77 @@ async fn write_log_file(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
+/// Deletes build log files last modified more than `max_age` ago.
+pub async fn remove_expired_logs(max_age: std::time::Duration) {
+    remove_expired_logs_in_dir(Path::new(LOGS_DIR), max_age, std::time::SystemTime::now()).await
+}
+
+async fn remove_expired_logs_in_dir(
+    logs_dir: &Path,
+    max_age: std::time::Duration,
+    now: std::time::SystemTime,
+) {
+    let mut entries = match fs::read_dir(logs_dir).await {
+        Ok(entries) => entries,
+        Err(e) => {
+            error!("read logs directory: {e}");
+            return;
+        }
+    };
+    let mut removed = 0usize;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let is_build_log = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| {
+                name.strip_suffix("_err.log")
+                    .or_else(|| name.strip_suffix("_out.log"))
+            })
+            .is_some_and(|id| validate_file_name(id).is_ok());
+        let expired = entry
+            .metadata()
+            .await
+            .and_then(|m| m.modified())
+            .is_ok_and(|modified| now.duration_since(modified).unwrap_or_default() >= max_age);
+        if is_build_log && expired {
+            match fs::remove_file(&path).await {
+                Ok(()) => removed += 1,
+                Err(e) => error!(path = %path.display(), "remove expired build log: {e}"),
+            }
+        }
+    }
+    if removed > 0 {
+        info!(removed, "removed expired build log files");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn only_expired_build_logs_are_removed() {
+        let dir = tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let build_logs = [format!("{id}_err.log"), format!("{id}_out.log")];
+        for name in build_logs.iter().chain([&"notes.txt".to_string()]) {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+        let day = std::time::Duration::from_secs(86_400);
+        let now = std::time::SystemTime::now();
+
+        remove_expired_logs_in_dir(dir.path(), day, now).await;
+        assert!(build_logs.iter().all(|name| dir.path().join(name).exists()));
+
+        remove_expired_logs_in_dir(dir.path(), day, now + day * 2).await;
+        assert!(build_logs
+            .iter()
+            .all(|name| !dir.path().join(name).exists()));
+        assert!(dir.path().join("notes.txt").exists());
+    }
 
     #[tokio::test]
     async fn test_log_file_operations() {
@@ -294,7 +360,7 @@ mod tests {
                 let keep = rpc.len() - cut;
                 let output = tokio::time::timeout(
                     Duration::from_secs(5),
-                    crate::build::output::run(&mut cmd, keep),
+                    crate::build::output::run(&mut cmd, keep, Duration::from_secs(60)),
                 )
                 .await
                 .unwrap()
