@@ -6568,6 +6568,7 @@ dependencies = [
  "envy",
  "hex",
  "http-body-util",
+ "libc",
  "moka",
  "reqwest 0.13.3",
  "serde",

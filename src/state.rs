@@ -5,7 +5,10 @@
 use crate::db::DbClient;
 use axum::extract::FromRef;
 use solana_client::nonblocking::rpc_client::RpcClient;
-use std::sync::{atomic::AtomicI64, Arc};
+use std::{
+    sync::{atomic::AtomicI64, Arc},
+    time::Duration,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -24,6 +27,8 @@ pub struct AppState {
     /// Unix-seconds of the last completed sweep, written only by the sweep
     /// loop; `0` = none since startup. Drives `/health/background-jobs`.
     pub last_sweep_at: Arc<AtomicI64>,
+    /// Wall-clock limit for one `solana-verify` run.
+    pub build_timeout: Duration,
 }
 
 impl AppState {
@@ -42,6 +47,7 @@ impl AppState {
             sweep_interval_seconds,
             max_reverifies_per_sweep,
             last_sweep_at: Arc::new(AtomicI64::new(0)),
+            build_timeout: Duration::from_secs(crate::config::DEFAULT_BUILD_TIMEOUT_SECONDS),
         }
     }
 }

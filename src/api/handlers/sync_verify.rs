@@ -73,7 +73,15 @@ async fn process_verification_sync(
         Err(error_response) => return error_response,
     };
 
-    match build::run_build(uuid, &params, &state.db, &state.rpc_url).await {
+    match build::run_build(
+        uuid,
+        &params,
+        &state.db,
+        &state.rpc_url,
+        state.build_timeout,
+    )
+    .await
+    {
         Ok(outcome) => {
             build::finalize_completed(&state.db, &state.rpc, uuid, &outcome, &params.program_id)
                 .await;

@@ -134,6 +134,7 @@ async fn execution_rejects_custom_image_even_when_setup_is_bypassed() {
         &NewBuild::from(&params),
         &db,
         &rpc.uri(),
+        std::time::Duration::from_secs(60),
     )
     .await;
     assert!(matches!(result, Err(ApiError::BadRequest(_))));
