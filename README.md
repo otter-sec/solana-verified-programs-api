@@ -103,6 +103,18 @@ curl https://verify.osec.io/resolve-hash/29e7713aa3c48e242e2847bc031fe2a03eb61aa
 - **Status/query endpoints**: 10,000 requests/second globally, ~100 requests/second per IP (burst 200)
 - **Webhook endpoints** (`/pda`, `/unverify`): not rate limited; require a valid `AUTHORIZATION` header instead
 
+### Build Capacity
+
+Each API instance runs at most `MAX_CONCURRENT_BUILDS` builds at once (default 2), shared by the verification endpoints, `/pda` events and sweep re-verification. There is no waiting queue:
+
+- Requests that match an existing build get that build's `request_id`, even at full capacity. Concurrent identical requests start only one build.
+- Other verification requests get HTTP 503 with a `Retry-After` header (seconds) when capacity is full, when 4 other requests are already checking for duplicates, or when that check waits more than 5 seconds on other requests for the same program. The limit keeps duplicate checks from using every database connection, so reads stay available.
+- `/pda` events and sweep re-verifications stay pending, and a later sweep retries them using the PDA from the program's upgrade authority or a trusted signer.
+
+A build keeps its slot until it finishes, even if the client disconnects. Target latency for `/status` at full capacity is p95 under 500 ms.
+
+Run a single replica: the limit applies to each instance separately, and an instance marks every in-progress build as failed when it starts.
+
 ### Security
 
 New hosted verifies accept PDA `--base-image` / `-b` from `solanafoundation/*` or `quay.io/ottersec/anchor`. `solana-verifiable-build` refs must match the pinned verifier `IMAGE_MAP` (known tag and/or approved digest) and are stored as `@sha256:…`; unknown tags, unknown digests, and tag/digest mismatches are rejected. Other trusted org images are accepted as given. The optional `docker.io/` prefix is supported for Hub images. Other registries/images are rejected before insert; omitting the image keeps the verifier's default. Existing verification status is left unchanged — historical rows are not untrusted by image.

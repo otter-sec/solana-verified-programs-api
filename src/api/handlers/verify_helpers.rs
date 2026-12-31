@@ -4,16 +4,15 @@
 #![allow(clippy::result_large_err)]
 
 use crate::{
-    api::responses::{ApiResponse, ErrorResponse, Status},
-    db::{DbClient, NewBuild},
-    errors::ErrorMessages,
+    api::responses::{ApiResponse, ErrorResponse, JobStatus, Status, VerifyResponse},
+    db::{BuildRow, NewBuild},
+    errors::{ApiError, ErrorMessages},
     onchain::{self, ProgramOnchainState},
     state::AppState,
     types::Address,
 };
 use axum::{http::StatusCode, Json};
 use tracing::error;
-use uuid::Uuid;
 
 /// Result type for verification setup operations
 pub type VerificationSetupResult = Result<NewBuild, (StatusCode, Json<ApiResponse>)>;
@@ -117,14 +116,37 @@ pub fn create_internal_error() -> (StatusCode, Json<ApiResponse>) {
     )
 }
 
-/// Inserts the build row and returns its UUID. Caller must set
-/// `params.signer` first.
-pub async fn create_and_insert_build(
-    db: &DbClient,
-    params: &NewBuild,
-) -> Result<Uuid, (StatusCode, Json<ApiResponse>)> {
-    db.insert_build(params).await.map_err(|e| {
-        error!("Error inserting build parameters: {:?}", e);
-        create_db_error()
-    })
+pub(crate) fn duplicate_response(build: &BuildRow) -> (StatusCode, Json<ApiResponse>) {
+    (
+        StatusCode::OK,
+        Json(
+            VerifyResponse {
+                status: build.status,
+                request_id: build.id.to_string(),
+                message: match build.status {
+                    JobStatus::InProgress => "Build verification already in progress".into(),
+                    JobStatus::Completed => "Verification already completed.".into(),
+                    JobStatus::Failed => "Build record exists.".into(),
+                },
+            }
+            .into(),
+        ),
+    )
+}
+
+pub(crate) fn admission_error_response(err: &ApiError) -> (StatusCode, Json<ApiResponse>) {
+    if !matches!(err, ApiError::NoBuildCapacity) {
+        error!("Failed to start build: {:?}", err);
+        return create_db_error();
+    }
+    (
+        err.status(),
+        Json(
+            ErrorResponse {
+                status: Status::Error,
+                error: err.to_string(),
+            }
+            .into(),
+        ),
+    )
 }

@@ -1,17 +1,20 @@
 use super::async_verify::SolanaProgramBuildParams;
-use super::verify_helpers::{create_and_insert_build, create_internal_error, setup_verification};
+use super::verify_helpers::{
+    admission_error_response, create_internal_error, duplicate_response, setup_verification,
+};
 use crate::{
-    api::responses::{
-        build_repository_url, ApiResponse, ErrorResponse, JobStatus, Status, StatusResponse,
-        VerifyResponse,
+    api::responses::{build_repository_url, ApiResponse, ErrorResponse, Status, StatusResponse},
+    build::{
+        self,
+        admission::{self, Admission},
     },
-    build,
     db::NewBuild,
     state::AppState,
 };
 use axum::{extract::State, http::StatusCode, Json};
 use chrono::Utc;
 use tracing::{error, info};
+use uuid::Uuid;
 
 /// `POST /verify_sync` -- verify synchronously and respond with the result.
 pub(crate) async fn process_sync_verification(
@@ -50,29 +53,22 @@ async fn process_verification_sync(
         }
     };
 
-    if let Ok(Some(dup)) = state.db.find_duplicate(&params).await {
-        return (
-            StatusCode::OK,
-            Json(
-                VerifyResponse {
-                    status: dup.status,
-                    request_id: dup.id.to_string(),
-                    message: match dup.status {
-                        JobStatus::InProgress => "Build verification already in progress".into(),
-                        JobStatus::Completed => "Verification already completed.".into(),
-                        JobStatus::Failed => "Build record exists.".into(),
-                    },
-                }
-                .into(),
-            ),
-        );
-    }
-
-    let uuid = match create_and_insert_build(&state.db, &params).await {
-        Ok(uuid) => uuid,
-        Err(error_response) => return error_response,
+    let job = match admission::start(state, params, false, run_verification).await {
+        Ok(Admission::Started { job, .. }) => job,
+        Ok(Admission::Duplicate(existing)) => return duplicate_response(&existing),
+        Err(e) => return admission_error_response(&e),
     };
+    job.await.unwrap_or_else(|e| {
+        error!("Verification task failed: {}", e);
+        create_internal_error()
+    })
+}
 
+async fn run_verification(
+    state: AppState,
+    params: NewBuild,
+    uuid: Uuid,
+) -> (StatusCode, Json<ApiResponse>) {
     match build::run_build(uuid, &params, &state.db, &state.rpc_url).await {
         Ok(outcome) => {
             build::finalize_completed(&state.db, &state.rpc, uuid, &outcome, &params.program_id)

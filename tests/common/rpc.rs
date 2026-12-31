@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::bpf_loader_upgradeable;
+use verified_programs_api::onchain::{OtterBuildParams, OTTER_VERIFY_PROGRAM_ID};
 use wiremock::matchers::{body_partial_json, method};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -246,6 +247,64 @@ pub fn encode_otter_pda(
     out.extend_from_slice(&deployed_slot.to_le_bytes());
     out.push(255); // bump
     out
+}
+
+pub fn otter_verify_pda(signer: &Pubkey, program: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(
+        &[b"otter_verify", signer.as_ref(), program.as_ref()],
+        &OTTER_VERIFY_PROGRAM_ID,
+    )
+    .0
+}
+
+/// Mocks a deployed program with an Otter Verify PDA signed by its authority.
+pub async fn build_pda(rpc: &MockRpc, args: &[&str]) -> OtterBuildParams {
+    let program = Pubkey::new_unique();
+    let authority = Pubkey::new_unique();
+    let program_data = program_data_pda(&program);
+    rpc.expect_get_multiple_accounts_for(
+        &[program],
+        vec![Some(account_value(
+            &bpf_loader_upgradeable::ID,
+            &program_account_bytes(&program_data),
+            1_000_000,
+        ))],
+    )
+    .await;
+    rpc.expect_get_multiple_accounts_for(
+        &[program_data],
+        vec![Some(account_value(
+            &bpf_loader_upgradeable::ID,
+            &program_data_account_bytes(0, Some(&authority), b"deployed program"),
+            1_000_000,
+        ))],
+    )
+    .await;
+    rpc.expect_get_account_info_for(
+        &program_data,
+        Some(account_value(
+            &bpf_loader_upgradeable::ID,
+            &program_data_account_bytes(0, Some(&authority), b"deployed program"),
+            1_000_000,
+        )),
+    )
+    .await;
+    let pda = otter_verify_pda(&authority, &program);
+    let bytes = encode_otter_pda(
+        &program,
+        &authority,
+        "",
+        "https://github.com/example/program",
+        "0123456789012345678901234567890123456789",
+        args,
+        0,
+    );
+    rpc.expect_get_account_info_for(
+        &pda,
+        Some(account_value(&OTTER_VERIFY_PROGRAM_ID, &bytes, 1_000_000)),
+    )
+    .await;
+    borsh::from_slice(&bytes[8..]).unwrap()
 }
 
 fn write_str(buf: &mut Vec<u8>, s: &str) {

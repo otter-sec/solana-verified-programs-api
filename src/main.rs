@@ -11,6 +11,10 @@ async fn main() {
         .init();
 
     let config = config::Config::from_env().expect("Failed to load configuration");
+    assert!(
+        config.max_concurrent_builds > 0,
+        "MAX_CONCURRENT_BUILDS must be at least 1"
+    );
 
     let db = db::DbClient::connect(
         &config.database_url,
@@ -33,6 +37,7 @@ async fn main() {
         &config.auth_secret,
         config.sweep_interval_seconds,
         config.max_reverifies_per_sweep,
+        config.max_concurrent_builds,
     );
 
     sweep::spawn(state.clone());
