@@ -432,7 +432,7 @@ async fn pda_enqueues_build_for_valid_otter_pda() {
     let (status, _) = post_with_auth(app, "/pda", AUTH_SECRET, &payload).await;
     assert_eq!(status, StatusCode::OK);
 
-    // pda_worker -> process_verification -> create_and_insert_build
+    // pda_worker -> process_verification -> admission::start
     // inserts the row synchronously; the build run is spawned and will
     // fail (no Docker) but the row is already there.
     let ok = wait_until(Duration::from_secs(5), || async {
@@ -467,7 +467,7 @@ async fn pda_dedupes_existing_inprogress_build() {
     let (app, db, _pg) = boot_with_rpc(&rpc.uri()).await;
 
     // Pre-seed a build row with exactly the fields `NewBuild::from(&OtterBuildParams)`
-    // will produce, in `in_progress`. find_duplicate must match it and
+    // will produce, in `in_progress`. The duplicate check must match it and
     // skip the insert.
     db.insert_build(&NewBuild {
         repository: PDA_TEST_REPO.to_string(),
@@ -498,7 +498,7 @@ async fn pda_dedupes_existing_inprogress_build() {
     let (status, _) = post_with_auth(app, "/pda", AUTH_SECRET, &payload).await;
     assert_eq!(status, StatusCode::OK);
 
-    // unverify_program (which precedes find_duplicate) fires either way;
+    // unverify_program (which precedes the duplicate check) fires either way;
     // poll for its on-chain hash to land, then assert build count stayed
     // at 1.
     let ok = wait_until(Duration::from_secs(5), || async {

@@ -1,5 +1,6 @@
 //! Spawning and lifecycle of `solana-verify` builds.
 
+pub mod admission;
 mod images;
 pub mod logs;
 

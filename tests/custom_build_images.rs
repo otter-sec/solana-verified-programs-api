@@ -1,75 +1,17 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::rpc::{
-    account_value, compute_program_hash, encode_otter_pda, program_account_bytes,
-    program_data_account_bytes, program_data_pda, MockRpc,
-};
+use common::rpc::{build_pda, compute_program_hash, MockRpc};
 use common::{boot_with_rpc, get, post};
-use solana_pubkey::Pubkey;
-use solana_sdk_ids::bpf_loader_upgradeable;
 use verified_programs_api::{
     build,
     db::{DbClient, NewBuild},
     errors::ApiError,
-    onchain::{OtterBuildParams, ProgramOnchainState, OTTER_VERIFY_PROGRAM_ID},
+    onchain::ProgramOnchainState,
     state::AppState,
     sweep,
     types::Address,
 };
-
-async fn build_pda(rpc: &MockRpc, args: &[&str]) -> OtterBuildParams {
-    let program = Pubkey::new_unique();
-    let authority = Pubkey::new_unique();
-    let program_data = program_data_pda(&program);
-    rpc.expect_get_multiple_accounts_for(
-        &[program],
-        vec![Some(account_value(
-            &bpf_loader_upgradeable::ID,
-            &program_account_bytes(&program_data),
-            1_000_000,
-        ))],
-    )
-    .await;
-    rpc.expect_get_multiple_accounts_for(
-        &[program_data],
-        vec![Some(account_value(
-            &bpf_loader_upgradeable::ID,
-            &program_data_account_bytes(0, Some(&authority), b"deployed program"),
-            1_000_000,
-        ))],
-    )
-    .await;
-    rpc.expect_get_account_info_for(
-        &program_data,
-        Some(account_value(
-            &bpf_loader_upgradeable::ID,
-            &program_data_account_bytes(0, Some(&authority), b"deployed program"),
-            1_000_000,
-        )),
-    )
-    .await;
-    let pda = Pubkey::find_program_address(
-        &[b"otter_verify", authority.as_ref(), program.as_ref()],
-        &OTTER_VERIFY_PROGRAM_ID,
-    )
-    .0;
-    let bytes = encode_otter_pda(
-        &program,
-        &authority,
-        "",
-        "https://github.com/example/program",
-        "0123456789012345678901234567890123456789",
-        args,
-        0,
-    );
-    rpc.expect_get_account_info_for(
-        &pda,
-        Some(account_value(&OTTER_VERIFY_PROGRAM_ID, &bytes, 1_000_000)),
-    )
-    .await;
-    borsh::from_slice(&bytes[8..]).unwrap()
-}
 
 async fn assert_no_builds(db: &DbClient) {
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM builds")
@@ -118,7 +60,7 @@ async fn sweep_rejects_custom_image_before_insertion() {
     )
     .await
     .unwrap();
-    let state = AppState::new(db.clone(), &rpc.uri(), "test-secret", 300, 1);
+    let state = AppState::new(db.clone(), &rpc.uri(), "test-secret", 300, 1, 2);
     sweep::run_once(&state).await.unwrap();
     assert_eq!(rpc.method_call_count("getAccountInfo").await, 1);
     assert_no_builds(&db).await;
@@ -146,7 +88,7 @@ async fn pda_worker_build_path_rejects_custom_image_before_insertion() {
     let rpc = MockRpc::start().await;
     let params = build_pda(&rpc, &["-b", "example/builder:latest"]).await;
     let (_, db, _pg) = boot_with_rpc(&rpc.uri()).await;
-    let state = AppState::new(db.clone(), &rpc.uri(), "test-secret", 300, 1);
+    let state = AppState::new(db.clone(), &rpc.uri(), "test-secret", 300, 1, 2);
     let (status, _) = verified_programs_api::api::handlers::async_verify::process_verification(
         state,
         NewBuild::from(&params),

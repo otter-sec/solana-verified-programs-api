@@ -6,7 +6,10 @@
 
 use crate::{
     api::responses::{BackgroundJobHealth, BackgroundJobStatus},
-    build,
+    build::{
+        self,
+        admission::{self, Admission},
+    },
     db::NewBuild,
     errors::{ApiError, Result},
     onchain::{get_otter_verify_params, snapshot_programs},
@@ -104,9 +107,13 @@ pub async fn run_once(state: &AppState) -> Result<()> {
 }
 
 /// Drains up to `max_reverifies_per_sweep` drift-flagged programs. Overflow
-/// stays flagged for the next cycle. The flag is cleared per program once
+/// stays flagged for the next cycle, as does everything left once the build
+/// slots are full. Otherwise the flag is cleared per program once
 /// handled, so a still-broken program isn't re-examined until it drifts again.
 async fn drain_reverify_queue(state: &AppState) {
+    if state.build_slots.available_permits() == 0 {
+        return;
+    }
     let cap = state.max_reverifies_per_sweep as i64;
     let candidates = match state.db.pending_reverify_candidates(cap).await {
         Ok(c) => c,
@@ -117,10 +124,12 @@ async fn drain_reverify_queue(state: &AppState) {
     };
 
     for (program_id, authority) in candidates {
-        if let Err(e) = reverify_one(state, &program_id, authority).await {
-            error!("sweep: reverify {}: {}", program_id, e);
+        match reverify_one(state, &program_id, authority).await {
+            Err(ApiError::NoBuildCapacity) => break,
+            Err(error) => error!("sweep: reverify {}: {}", program_id, error),
+            Ok(()) => {}
         }
-        // Clear regardless of outcome -- only a fresh drift re-queues it.
+        // Clear on any other outcome -- only a fresh drift re-queues it.
         if let Err(e) = state.db.clear_pending_reverify(&program_id).await {
             error!("sweep: clear pending for {}: {}", program_id, e);
         }
@@ -160,17 +169,13 @@ async fn reverify_one(
         Err(e) => return Err(e),
     };
 
-    // Skip if these params were already built (any status, incl. failed):
-    // covers the unchanged-PDA case and avoids retrying failures.
-    if state.db.has_build_for_params(&new_build).await? {
-        return Ok(());
+    // Failed builds count as duplicates, so they aren't retried.
+    let admission = admission::start(state.clone(), new_build, true, |state, params, id| {
+        build::execute(id, params, state, None)
+    })
+    .await?;
+    if let Admission::Started { build_id, .. } = admission {
+        info!("sweep: re-verifying {} (build {})", program_id, build_id);
     }
-
-    let build_id = state.db.insert_build(&new_build).await?;
-    info!("sweep: re-verifying {} (build {})", program_id, build_id);
-    let task_state = state.clone();
-    tokio::spawn(async move {
-        build::execute(build_id, new_build, task_state, None).await;
-    });
     Ok(())
 }

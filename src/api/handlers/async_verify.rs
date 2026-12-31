@@ -1,7 +1,10 @@
-use super::verify_helpers::{create_and_insert_build, setup_verification};
+use super::verify_helpers::{admission_error_response, duplicate_response, setup_verification};
 use crate::{
     api::responses::{ApiResponse, ErrorResponse, JobStatus, Status, VerifyResponse},
-    build,
+    build::{
+        self,
+        admission::{self, Admission},
+    },
     db::{DbClient, NewBuild},
     onchain::is_program_data_missing,
     state::AppState,
@@ -11,7 +14,6 @@ use axum::{extract::State, http::StatusCode, Json};
 use serde::Deserialize;
 use solana_client::nonblocking::rpc_client::RpcClient;
 use tracing::{error, info};
-use uuid::Uuid;
 
 /// Request body for `POST /verify`. Build params come from the on-chain
 /// Otter Verify PDA; only `program_id` (and optionally `webhook_url`) is
@@ -93,58 +95,31 @@ pub async fn process_verification(
         }
     };
 
-    // Check for existing verification
-    if let Ok(Some(dup)) = state.db.find_duplicate(&payload).await {
-        check_program_closed(&state.db, &state.rpc, &payload.program_id).await;
-        return (
-            StatusCode::OK,
-            Json(
-                VerifyResponse {
-                    status: dup.status,
-                    request_id: dup.id.to_string(),
-                    message: match dup.status {
-                        JobStatus::InProgress => "Build verification already in progress".into(),
-                        JobStatus::Completed => "Verification already completed.".into(),
-                        JobStatus::Failed => "Build record exists.".into(),
-                    },
-                }
-                .into(),
-            ),
-        );
-    }
-
-    let verification_uuid = match create_and_insert_build(&state.db, &payload).await {
-        Ok(uuid) => uuid,
-        Err(error_response) => return error_response,
+    let program_id = payload.program_id;
+    let admission = admission::start(state.clone(), payload, false, |state, params, id| {
+        build::execute(id, params, state, webhook_url)
+    })
+    .await;
+    let build_id = match admission {
+        Ok(Admission::Started { build_id, .. }) => build_id,
+        Ok(Admission::Duplicate(existing)) => {
+            check_program_closed(&state.db, &state.rpc, &program_id).await;
+            return duplicate_response(&existing);
+        }
+        Err(e) => return admission_error_response(&e),
     };
-
-    spawn_verification_task(state, payload, verification_uuid, webhook_url).await;
 
     (
         StatusCode::OK,
         Json(
             VerifyResponse {
                 status: JobStatus::InProgress,
-                request_id: verification_uuid.to_string(),
+                request_id: build_id.to_string(),
                 message: "Build verification started".to_string(),
             }
             .into(),
         ),
     )
-}
-
-/// Spawns an asynchronous verification task
-async fn spawn_verification_task(
-    state: AppState,
-    payload: NewBuild,
-    uuid: Uuid,
-    webhook_url: Option<String>,
-) {
-    info!("Verification task spawned with UUID: {}", uuid);
-    tokio::spawn(async move {
-        info!("Spawning verification task with uuid: {}", uuid);
-        build::execute(uuid, payload, state, webhook_url).await;
-    });
 }
 
 /// Checks if the program's buffer account is missing, and if so,

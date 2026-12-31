@@ -15,7 +15,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use sqlx::{postgres::PgPoolOptions, PgConnection, PgPool, Postgres, Transaction};
 use std::time::Duration;
 use tracing::info;
 use uuid::Uuid;
@@ -32,6 +32,9 @@ pub enum JobStatus {
 }
 
 pub const PER_PAGE: i64 = 20;
+
+/// Postgres error code for an expired `lock_timeout`.
+const LOCK_NOT_AVAILABLE: &str = "55P03";
 
 #[derive(Clone)]
 pub struct DbClient {
@@ -184,33 +187,102 @@ impl From<&OtterBuildParams> for NewBuild {
     }
 }
 
+/// Inserts an `in_progress` build row and returns its UUID.
+pub(crate) async fn insert_build(conn: &mut PgConnection, b: &NewBuild) -> Result<Uuid> {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO builds (
+            id, repository, commit_hash, program_id, lib_name,
+            base_docker_image, mount_path, workspace_path, cargo_args, bpf_flag, arch,
+            signer, status
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+    )
+    .bind(id)
+    .bind(&b.repository)
+    .bind(&b.commit_hash)
+    .bind(b.program_id)
+    .bind(&b.lib_name)
+    .bind(&b.base_docker_image)
+    .bind(&b.mount_path)
+    .bind(&b.workspace_path)
+    .bind(&b.cargo_args)
+    .bind(b.bpf_flag)
+    .bind(&b.arch)
+    .bind(b.signer)
+    .bind(JobStatus::InProgress)
+    .execute(conn)
+    .await?;
+    Ok(id)
+}
+
+/// Most recent build with identical params. `include_failed = false` ignores
+/// failed rows (they're retryable); `true` counts every status.
+pub(crate) async fn latest_build_for_params(
+    conn: &mut PgConnection,
+    b: &NewBuild,
+    include_failed: bool,
+) -> Result<Option<BuildRow>> {
+    Ok(sqlx::query_as::<_, BuildRow>(
+        "SELECT * FROM builds
+         WHERE program_id = $1
+           AND repository = $2
+           AND (commit_hash       IS NOT DISTINCT FROM $3)
+           AND (lib_name          IS NOT DISTINCT FROM $4)
+           AND (base_docker_image IS NOT DISTINCT FROM $5)
+           AND (mount_path        IS NOT DISTINCT FROM $6)
+           AND (workspace_path    IS NOT DISTINCT FROM $7)
+           AND (cargo_args        IS NOT DISTINCT FROM $8)
+           AND bpf_flag = $9
+           AND (arch              IS NOT DISTINCT FROM $10)
+           AND (signer            IS NOT DISTINCT FROM $11)
+           AND ($12 OR status <> 'failed')
+         ORDER BY created_at DESC
+         LIMIT 1",
+    )
+    .bind(b.program_id)
+    .bind(&b.repository)
+    .bind(&b.commit_hash)
+    .bind(&b.lib_name)
+    .bind(&b.base_docker_image)
+    .bind(&b.mount_path)
+    .bind(&b.workspace_path)
+    .bind(&b.cargo_args)
+    .bind(b.bpf_flag)
+    .bind(&b.arch)
+    .bind(b.signer)
+    .bind(include_failed)
+    .fetch_optional(conn)
+    .await?)
+}
+
 impl DbClient {
-    /// Inserts an `in_progress` build row and returns its UUID.
+    /// Inserts a build without duplicate or capacity checks; requests go
+    /// through [`crate::build::admission::start`].
     pub async fn insert_build(&self, b: &NewBuild) -> Result<Uuid> {
-        let id = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO builds (
-                id, repository, commit_hash, program_id, lib_name,
-                base_docker_image, mount_path, workspace_path, cargo_args, bpf_flag, arch,
-                signer, status
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
-        )
-        .bind(id)
-        .bind(&b.repository)
-        .bind(&b.commit_hash)
-        .bind(b.program_id)
-        .bind(&b.lib_name)
-        .bind(&b.base_docker_image)
-        .bind(&b.mount_path)
-        .bind(&b.workspace_path)
-        .bind(&b.cargo_args)
-        .bind(b.bpf_flag)
-        .bind(&b.arch)
-        .bind(b.signer)
-        .bind(JobStatus::InProgress)
-        .execute(&self.pool)
-        .await?;
-        Ok(id)
+        let mut conn = self.pool.acquire().await?;
+        insert_build(&mut conn, b).await
+    }
+
+    /// Opens a transaction that blocks other build admissions for the same
+    /// program until it ends. Gives up with [`ApiError::NoBuildCapacity`] after
+    /// 5 seconds so waiting requests can't hold pool connections indefinitely.
+    pub(crate) async fn lock_program_builds(
+        &self,
+        program_id: &Address,
+    ) -> Result<Transaction<'static, Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout = '5s'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(program_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| match e.as_database_error().and_then(|d| d.code()) {
+                Some(code) if code == LOCK_NOT_AVAILABLE => ApiError::NoBuildCapacity,
+                _ => e.into(),
+            })?;
+        Ok(tx)
     }
 
     /// Transitions a build to `completed`, records its executable hash, and
@@ -237,6 +309,21 @@ impl DbClient {
     pub async fn mark_build_failed(&self, id: Uuid, error: &str) -> Result<()> {
         sqlx::query(
             "UPDATE builds SET status = $1, error_message = $2, completed_at = NOW() WHERE id = $3",
+        )
+        .bind(JobStatus::Failed)
+        .bind(error)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Marks a build failed only while it is still `in_progress`, so a crashed
+    /// task can't overwrite a result that was already saved.
+    pub async fn fail_unfinished_build(&self, id: Uuid, error: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE builds SET status = $1, error_message = $2, completed_at = NOW()
+             WHERE id = $3 AND status = 'in_progress'",
         )
         .bind(JobStatus::Failed)
         .bind(error)
@@ -283,59 +370,6 @@ impl DbClient {
         .bind(program_id)
         .fetch_one(&self.pool)
         .await?)
-    }
-
-    /// Most recent build with identical params. `include_failed = false`
-    /// ignores failed rows (they're retryable); `true` counts every status.
-    /// `$12` toggles the failed filter so both callers share one query.
-    async fn latest_build_for_params(
-        &self,
-        b: &NewBuild,
-        include_failed: bool,
-    ) -> Result<Option<BuildRow>> {
-        Ok(sqlx::query_as::<_, BuildRow>(
-            "SELECT * FROM builds
-             WHERE program_id = $1
-               AND repository = $2
-               AND (commit_hash       IS NOT DISTINCT FROM $3)
-               AND (lib_name          IS NOT DISTINCT FROM $4)
-               AND (base_docker_image IS NOT DISTINCT FROM $5)
-               AND (mount_path        IS NOT DISTINCT FROM $6)
-               AND (workspace_path    IS NOT DISTINCT FROM $7)
-               AND (cargo_args        IS NOT DISTINCT FROM $8)
-               AND bpf_flag = $9
-               AND (arch              IS NOT DISTINCT FROM $10)
-               AND (signer            IS NOT DISTINCT FROM $11)
-               AND ($12 OR status <> 'failed')
-             ORDER BY created_at DESC
-             LIMIT 1",
-        )
-        .bind(b.program_id)
-        .bind(&b.repository)
-        .bind(&b.commit_hash)
-        .bind(&b.lib_name)
-        .bind(&b.base_docker_image)
-        .bind(&b.mount_path)
-        .bind(&b.workspace_path)
-        .bind(&b.cargo_args)
-        .bind(b.bpf_flag)
-        .bind(&b.arch)
-        .bind(b.signer)
-        .bind(include_failed)
-        .fetch_optional(&self.pool)
-        .await?)
-    }
-
-    /// Most recent non-failed build with identical params; failed rows are
-    /// ignored (they're retryable).
-    pub async fn find_duplicate(&self, b: &NewBuild) -> Result<Option<BuildRow>> {
-        self.latest_build_for_params(b, false).await
-    }
-
-    /// Whether *any* build with identical params exists, counting `failed`
-    /// rows -- so a failed attempt blocks a rebuild rather than retrying.
-    pub async fn has_build_for_params(&self, b: &NewBuild) -> Result<bool> {
-        Ok(self.latest_build_for_params(b, true).await?.is_some())
     }
 
     /// Up to `limit` programs the sweep flagged as drifted (`pending_reverify`)
@@ -568,8 +602,8 @@ impl DbClient {
     /// sweep's own drift check wouldn't catch it -- the flag is the backstop.
     pub async fn unverify_program(&self, program_id: &Address, on_chain_hash: &str) -> Result<()> {
         sqlx::query(
-            "INSERT INTO program_state (program_id, on_chain_hash, last_checked)
-             VALUES ($1, $2, NOW())
+            "INSERT INTO program_state (program_id, on_chain_hash, last_checked, pending_reverify)
+             VALUES ($1, $2, NOW(), TRUE)
              ON CONFLICT (program_id) DO UPDATE
              SET on_chain_hash = EXCLUDED.on_chain_hash,
                  last_checked = NOW(),

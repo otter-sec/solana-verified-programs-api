@@ -25,6 +25,10 @@ pub struct Config {
     /// later cycles.
     #[serde(default = "default_max_reverifies_per_sweep")]
     pub max_reverifies_per_sweep: usize,
+    /// Max verification builds admitted at once on this API instance
+    /// (default: 2).
+    #[serde(default = "default_max_concurrent_builds")]
+    pub max_concurrent_builds: usize,
 }
 
 impl Config {
@@ -48,4 +52,8 @@ fn default_db_max_connections() -> u32 {
 /// Default per-sweep re-verification cap: 3 builds
 fn default_max_reverifies_per_sweep() -> usize {
     3
+}
+
+fn default_max_concurrent_builds() -> usize {
+    2
 }

@@ -3,7 +3,8 @@ use axum::http::Request;
 use axum::response::IntoResponse;
 use axum::{
     error_handling::HandleErrorLayer,
-    http::{Method, StatusCode},
+    http::{header, HeaderValue, Method, StatusCode},
+    middleware::map_response,
     response::Response,
     routing::{get, post},
     BoxError, Router,
@@ -24,6 +25,17 @@ use tracing::{warn, Span};
 
 use crate::api::handlers::index::{index, landing_page};
 use crate::api::handlers::*;
+
+const RETRY_AFTER_SECONDS: HeaderValue = HeaderValue::from_static("60");
+
+async fn add_retry_after(mut response: Response) -> Response {
+    if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, RETRY_AFTER_SECONDS);
+    }
+    response
+}
 
 pub fn initialize_router(state: AppState) -> Router {
     let error_handler = || {
@@ -119,6 +131,7 @@ pub fn initialize_router(state: AppState) -> Router {
             post(process_async_verification_with_signer),
         )
         .route("/verify_sync", post(process_sync_verification))
+        .layer(map_response(add_retry_after))
         .layer(
             global_rate_limit(5)
                 .layer(CompressionLayer::new().zstd(true))
