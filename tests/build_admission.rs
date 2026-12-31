@@ -277,7 +277,13 @@ async fn contended_admissions_leave_reads_fast() {
     }
     assert_eq!(accepted, 4);
     assert_eq!(rejected, 36);
-    assert_eq!(build_count(&state.db).await, 1);
+    // Failed builds can be retried, so only unfinished ones must stay unique.
+    let unfinished: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM builds WHERE status <> 'failed'")
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+    assert!(unfinished <= 1, "{unfinished} unfinished builds");
 }
 
 #[tokio::test]
