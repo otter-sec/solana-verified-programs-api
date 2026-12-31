@@ -8,7 +8,10 @@ use crate::{
 };
 use std::future::Future;
 use tokio::{sync::OwnedSemaphorePermit, task::JoinHandle};
+use tracing::error;
 use uuid::Uuid;
+
+const STOPPED: &str = "build task stopped unexpectedly";
 
 pub enum Admission<T> {
     Started { build_id: Uuid, job: JoinHandle<T> },
@@ -37,14 +40,44 @@ where
             Reservation::New(build_id, permit) => (build_id, permit),
             Reservation::Duplicate(existing) => return Ok(Admission::Duplicate(existing)),
         };
-        let job = tokio::spawn(async move {
-            let _permit = permit;
-            job(state, params, build_id).await
-        });
+        let job = tokio::spawn(run_job(state, params, build_id, permit, job));
         Ok(Admission::Started { build_id, job })
     })
     .await
     .map_err(|e| ApiError::Custom(format!("start build task: {e}")))?
+}
+
+async fn run_job<F, Fut>(
+    state: AppState,
+    params: NewBuild,
+    build_id: Uuid,
+    permit: OwnedSemaphorePermit,
+    job: F,
+) -> Fut::Output
+where
+    F: FnOnce(AppState, NewBuild, Uuid) -> Fut + Send + 'static,
+    Fut: Future + Send + 'static,
+    Fut::Output: Send + 'static,
+{
+    let _permit = permit;
+    let db = state.db.clone();
+    let task = tokio::spawn(job(state, params, build_id));
+    match task.await {
+        Ok(output) => output,
+        Err(err) => {
+            fail_stopped(&db, build_id).await;
+            if err.is_panic() {
+                std::panic::resume_unwind(err.into_panic());
+            }
+            panic!("{STOPPED}");
+        }
+    }
+}
+
+async fn fail_stopped(db: &crate::db::DbClient, build_id: Uuid) {
+    if let Err(e) = db.fail_unfinished_build(build_id, STOPPED).await {
+        error!("mark stopped build {build_id} failed: {e}");
+    }
 }
 
 enum Reservation {

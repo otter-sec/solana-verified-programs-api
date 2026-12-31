@@ -318,6 +318,21 @@ impl DbClient {
         Ok(())
     }
 
+    /// Marks a build failed only while it is still `in_progress`, so a crashed
+    /// task can't overwrite a result that was already saved.
+    pub async fn fail_unfinished_build(&self, id: Uuid, error: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE builds SET status = $1, error_message = $2, completed_at = NOW()
+             WHERE id = $3 AND status = 'in_progress'",
+        )
+        .bind(JobStatus::Failed)
+        .bind(error)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Marks every `in_progress` row as `failed`. Called at startup so
     /// builds whose owning task died with a previous process don't sit
     /// blocking the dedupe filter forever. Returns the number of rows

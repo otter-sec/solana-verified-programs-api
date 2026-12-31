@@ -25,7 +25,7 @@ use tower::ServiceExt;
 use verified_programs_api::{
     api::{handlers::async_verify::process_verification, routes::initialize_router},
     build::admission::{self, Admission},
-    db::{DbClient, NewBuild},
+    db::{DbClient, JobStatus, NewBuild},
     errors::ApiError,
     onchain::OTTER_VERIFY_PROGRAM_ID,
     state::AppState,
@@ -278,6 +278,29 @@ async fn contended_admissions_leave_reads_fast() {
     assert_eq!(accepted, 4);
     assert_eq!(rejected, 36);
     assert_eq!(build_count(&state.db).await, 1);
+}
+
+#[tokio::test]
+async fn panicked_build_is_failed_and_can_be_retried() {
+    let (state, _pg) = boot(RPC_URL).await;
+    let params = new_build();
+    let Admission::Started { build_id, job } =
+        admission::start(state.clone(), params.clone(), false, |_, _, _| async {
+            panic!("build task panic")
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a new build");
+    };
+    assert!(job.await.is_err());
+
+    let row = state.db.get_build(build_id).await.unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::Failed);
+    assert_eq!(state.build_slots.available_permits(), 2);
+
+    let retry = admission::start(state, params, false, |_, _, _| async {}).await;
+    assert!(matches!(retry, Ok(Admission::Started { build_id: id, .. }) if id != build_id));
 }
 
 #[tokio::test]
